@@ -406,10 +406,11 @@ describe('AiScript common API', () => {
 		expect(res).toStrictEqual(values.STR('https://example.com/'));
 	});
 
+	// この fork では nyaize を無効にしているため、入力がそのまま返る
 	test.concurrent('nyaize', async () => {
 		const [res] = await exe(`
 			<: Mk:nyaize('な')
 		`);
-		expect(res).toStrictEqual(values.STR('にゃ'));
+		expect(res).toStrictEqual(values.STR('な'));
 	});
 });

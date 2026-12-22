@@ -1,0 +1,32 @@
+# Bun AOT 版イメージ (Dockerfile の bun-runner) で連合テストを行うときに重ねる設定
+#   docker compose -f compose.yml -f compose.override.yaml -f compose.bun.yaml up
+services:
+  # 依存パッケージはイメージに含まれるので、インストールは不要
+  setup:
+    command: !override ["true"]
+
+  misskey.a.test:
+    image: ${MISSKEY_BUN_IMAGE:-misskey-bun}
+    command: !override ["bash", "-c", "./packages/backend/built/misskey migrate && exec ./packages/backend/built/misskey"]
+    volumes: !override
+      - type: bind
+        source: ./.config/a.test.default.yml
+        target: /misskey/.config/default.yml
+        read_only: true
+      - type: bind
+        source: ./certificates/rootCA.crt
+        target: /usr/local/share/ca-certificates/rootCA.crt
+        read_only: true
+
+  misskey.b.test:
+    image: ${MISSKEY_BUN_IMAGE:-misskey-bun}
+    command: !override ["bash", "-c", "./packages/backend/built/misskey migrate && exec ./packages/backend/built/misskey"]
+    volumes: !override
+      - type: bind
+        source: ./.config/b.test.default.yml
+        target: /misskey/.config/default.yml
+        read_only: true
+      - type: bind
+        source: ./certificates/rootCA.crt
+        target: /usr/local/share/ca-certificates/rootCA.crt
+        read_only: true

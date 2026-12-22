@@ -1,0 +1,105 @@
+name: Test (Bun production image)
+
+# 本番と同じ arm64 で、本番用イメージ (Dockerfile の bun-runner) を本番と同じコマンドで起動して確認する。デプロイはしない
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - patches/**
+      - packages/backend/**
+      - .github/taskdef.json
+      - .github/workflows/test-bun.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Bun image (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: bun-runner
+          load: true
+          provenance: false
+          tags: misskey-bun
+          cache-from: type=gha,scope=arm64
+      - name: Extract build output for the federation test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: native-builder
+          load: true
+          provenance: false
+          tags: misskey-builder
+          cache-from: type=gha,scope=arm64
+
+      - name: Start with the production command
+        run: |
+          docker network create prod
+          docker run -d --name db --network prod -e POSTGRES_DB=misskey -e POSTGRES_USER=misskey -e POSTGRES_PASSWORD=misskey postgres:17-alpine
+          docker run -d --name redis --network prod redis:7-alpine
+          timeout 60 bash -c 'until docker exec db pg_isready -q -h 127.0.0.1 -U misskey -d misskey; do sleep 1; done'
+          config=$(cat <<'YML'
+          url: http://localhost:3000/
+          port: 3000
+          db: { host: db, port: 5432, db: misskey, user: misskey, pass: misskey }
+          dbReplications: false
+          redis: { host: redis, port: 6379 }
+          fulltextSearch: { provider: sqlLike }
+          id: aidx
+          YML
+          )
+          docker run -d --name web --network prod --memory 1500m -p 3000:3000 -e MISSKEY_DEFAULT_YML="$config" misskey-bun \
+            bash -c "$(jq -er '.containerDefinitions[0].command[2]' .github/taskdef.json)"
+          timeout 90 bash -c 'until curl -sf http://localhost:3000/healthz > /dev/null; do sleep 1; done'
+          docker exec web bash /misskey/healthcheck.sh
+      - name: Smoke test
+        run: |
+          api() { curl -sSf -X POST -H 'content-type: application/json' "http://localhost:3000/api/$1" -d "$2"; }
+          test "$(docker exec web uname -m)" = aarch64
+          token=$(api admin/accounts/create '{"username":"admin","password":"admin"}' | jq -er .token)
+          api notes/create "{\"i\":\"$token\",\"text\":\"hello\"}" | jq -e '.createdNote.text == "hello"'
+          # 画像の変換 (sharp) とセンシティブ判定用ハッシュなど、ネイティブモジュールを通る経路
+          curl -sSf -F "i=$token" -F 'file=@packages/backend/assets/avatar.png' http://localhost:3000/api/drive/files/create \
+            | tee /dev/stderr | jq -e '.blurhash != null and .thumbnailUrl != null'
+          curl -sSf http://localhost:3000/ | grep -q '<title>'
+      - name: Stop gracefully
+        run: |
+          docker stop -t 60 web
+          test "$(docker inspect -f '{{.State.ExitCode}}' web)" = 0
+      - name: Log
+        if: always()
+        run: docker logs web 2>&1 | tail -n 100
+
+      - name: Federation test
+        run: |
+          container=$(docker create misskey-builder)
+          for path in built packages/backend/built packages/misskey-js/built packages/misskey-reversi/built packages/i18n/built; do
+            docker cp -q "$container:/misskey/$path" "$path"
+          done
+          docker rm "$container"
+          cd packages/backend/test-federation
+          bash ./setup.sh
+          sudo chmod 644 ./certificates/*.test.key
+          export NODE_VERSION=$(cat ../../../.node-version)
+          export COMPOSE_FILE=compose.yml:compose.override.yaml:compose.bun.yaml
+          docker compose up -d --scale tester=0 || { docker compose logs | tail -n 300; exit 1; }
+          docker compose run --no-deps tester
+      - name: Federation log
+        if: failure()
+        working-directory: packages/backend/test-federation
+        run: NODE_VERSION=$(cat ../../../.node-version) docker compose logs | grep -E '^misskey' | tail -n 300

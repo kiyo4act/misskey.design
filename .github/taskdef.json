@@ -25,7 +25,7 @@
       "command": [
         "bash",
         "-c",
-        "set -eu; mkdir -p /misskey/.config; printf '%s' \"$MISSKEY_DEFAULT_YML\" > /misskey/.config/default.yml; exec node scripts/start.mjs --migrate"
+        "set -eu; mkdir -p /misskey/.config; printf '%s' \"$MISSKEY_DEFAULT_YML\" > /misskey/.config/default.yml; ./packages/backend/built/misskey migrate; exec ./packages/backend/built/misskey"
       ],
       "secrets": [
         {

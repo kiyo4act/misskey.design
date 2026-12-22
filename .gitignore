@@ -86,3 +86,6 @@ vite.config.local-dev.ts.timestamp-*
 
 # claude
 .claude/*
+
+# aot/build.mjs が生成する
+/packages/backend/aot/migrations.gen.js
