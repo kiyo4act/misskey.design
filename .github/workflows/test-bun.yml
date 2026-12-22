@@ -63,7 +63,7 @@ jobs:
           id: aidx
           YML
           )
-          docker run -d --name web --network prod --memory 1500m -p 3000:3000 -e MISSKEY_DEFAULT_YML="$config" misskey-bun \
+          docker run -d --name web --network prod --memory "$(jq -er '.containerDefinitions[0].memory' .github/taskdef.json)m" -p 3000:3000 -e MISSKEY_DEFAULT_YML="$config" misskey-bun \
             bash -c "$(jq -er '.containerDefinitions[0].command[2]' .github/taskdef.json)"
           timeout 90 bash -c 'until curl -sf http://localhost:3000/healthz > /dev/null; do sleep 1; done'
           docker exec web bash /misskey/healthcheck.sh
