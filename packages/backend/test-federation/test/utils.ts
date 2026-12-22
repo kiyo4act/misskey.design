@@ -274,6 +274,22 @@ export function deepStrictEqualWithExcludedFields<T>(actual: T, expected: T, exc
 /** 「発火しない」ことの確認に使う待ち時間 */
 const NOT_FIRED_TIMEOUT = 500;
 
+/**
+ * これより前に `stream` へ送った購読が、サーバー側で有効になるまで待つ。
+ *
+ * 購読の完了を待たずに投稿や削除をすると、連合の方が早く終わった場合にイベントを取り逃す。
+ * サーバーは受け取ったメッセージを順番に処理するので、最後に送った接続要求の応答が返れば、それ以前の購読も済んでいる。
+ */
+async function waitForSubscription(stream: Misskey.Stream): Promise<void> {
+	const id = 'wait-for-subscription';
+	await new Promise<void>(resolve => {
+		stream.on('connected' as never, ((body: { id: string }) => {
+			if (body.id === id) resolve();
+		}) as never);
+		stream.send('connect', { channel: 'serverStats', id, pong: true });
+	});
+}
+
 export async function isFired<C extends keyof Misskey.Channels, T extends keyof Misskey.Channels[C]['events']>(
 	host: Host,
 	user: { i: string },
@@ -299,6 +315,7 @@ export async function isFired<C extends keyof Misskey.Channels, T extends keyof 
 			}) as any);
 		});
 
+		await waitForSubscription(stream);
 		await trigger();
 		return await Promise.race([
 			receivePromise,
@@ -334,6 +351,7 @@ export async function isNoteUpdatedEventFired(
 			});
 		});
 
+		await waitForSubscription(stream);
 		await trigger();
 
 		return await Promise.race([
