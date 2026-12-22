@@ -71,6 +71,8 @@ jobs:
         run: |
           api() { curl -sSf -X POST -H 'content-type: application/json' "http://localhost:3000/api/$1" -d "$2"; }
           test "$(docker exec web uname -m)" = aarch64
+          # LD_PRELOAD は読み込みに失敗しても警告だけで起動するので、実際に使われていることを確かめる
+          docker exec web sh -c 'for p in /proc/[0-9]*; do if grep -qx misskey "$p/comm"; then exec grep -q libjemalloc "$p/maps"; fi; done; exit 1'
           token=$(api admin/accounts/create '{"username":"admin","password":"admin"}' | jq -er .token)
           api notes/create "{\"i\":\"$token\",\"text\":\"hello\"}" | jq -e '.createdNote.text == "hello"'
           # 画像の変換 (sharp) とセンシティブ判定用ハッシュなど、ネイティブモジュールを通る経路
