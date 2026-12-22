@@ -68,6 +68,53 @@ RUN node -e "console.log(JSON.parse(require('node:fs').readFileSync('./package.j
 RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
 	pnpm i --frozen-lockfile --aggregate-output
 
+# Bun の事前コンパイル (AOT) で、サーバーとマイグレーションを1つの実行ファイルにする (本番で使用: `--target bun-runner`)
+# AOT は実行中の環境向けにしかコンパイルできないため、ビルド環境と対象のプラットフォームは同じにすること
+
+FROM native-builder AS bun-builder
+
+COPY --link --from=oven/bun:1.5.0 /usr/local/bin/bun /usr/local/bin/bun
+
+WORKDIR /misskey/packages/backend
+
+RUN node aot/build.mjs built/misskey
+
+# ネイティブモジュール・絵文字素材と、実行時に場所の解決が必要なパッケージだけを取り出す
+RUN mkdir -p /out/node_modules/.pnpm /out/packages/backend/node_modules/@napi-rs /out/packages/backend/node_modules/@misskey-dev \
+	&& cd /misskey/node_modules/.pnpm \
+	&& cp -a $(ls | grep -E '^(@napi-rs\+canvas(-linux-.*-gnu)?@|@img\+|sharp@|slacc(-linux-.*-gnu)?@|@misskey-dev\+emoji-assets@|detect-libc@|semver@|bufferutil@|utf-8-validate@|node-gyp-build@|reflect-metadata@|ipaddr\.js@|pg@|pg-[a-z-]+@|pgpass@|postgres-[a-z]+@|split2@|xtend@)') /out/node_modules/.pnpm/ \
+	&& cd /misskey/packages/backend/node_modules \
+	&& for m in reflect-metadata ipaddr.js pg sharp slacc bufferutil utf-8-validate @napi-rs/canvas @misskey-dev/emoji-assets; do cp -a "$m" "/out/packages/backend/node_modules/$m"; done
+
+FROM debian:trixie-slim AS bun-runner
+
+ARG UID="991"
+ARG GID="991"
+
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends ffmpeg tini curl ca-certificates \
+	&& groupadd -g "${GID}" misskey \
+	&& useradd -l -u "${UID}" -g "${GID}" -m -d /misskey misskey \
+	&& find / -type d -path /sys -prune -o -type d -path /proc -prune -o -type f -perm /u+s -ignore_readdir_race -exec chmod u-s {} \; \
+	&& find / -type d -path /sys -prune -o -type d -path /proc -prune -o -type f -perm /g+s -ignore_readdir_race -exec chmod g-s {} \; \
+	&& apt-get clean \
+	&& rm -rf /var/lib/apt/lists
+
+USER misskey
+WORKDIR /misskey
+
+COPY --chown=misskey:misskey --from=bun-builder /misskey/package.json /misskey/healthcheck.sh ./
+COPY --chown=misskey:misskey --from=bun-builder /misskey/built ./built
+COPY --chown=misskey:misskey --from=bun-builder /misskey/packages/backend/assets ./packages/backend/assets
+COPY --chown=misskey:misskey --from=bun-builder /misskey/packages/frontend/assets ./packages/frontend/assets
+COPY --chown=misskey:misskey --from=bun-builder /out ./
+COPY --chown=misskey:misskey --from=bun-builder /misskey/packages/backend/built/misskey ./packages/backend/built/misskey
+
+ENV NODE_ENV=production
+HEALTHCHECK --interval=5s --retries=20 CMD ["/bin/bash", "/misskey/healthcheck.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["bash", "-c", "./packages/backend/built/misskey migrate && exec ./packages/backend/built/misskey"]
+
 FROM node:${NODE_VERSION}-slim AS runner
 
 ARG UID="991"
