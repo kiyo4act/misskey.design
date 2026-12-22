@@ -1,0 +1,17 @@
+{
+	"name": "re2",
+	"version": "0.0.0-re2js",
+	"description": "re2js を re2 と同じ使い方で提供する互換パッケージ",
+	"private": true,
+	"type": "module",
+	"license": "AGPL-3.0-only",
+	"exports": {
+		".": {
+			"types": "./index.d.ts",
+			"default": "./index.js"
+		}
+	},
+	"dependencies": {
+		"re2js": "2.11.0"
+	}
+}
