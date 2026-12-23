@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { setTimeout } from 'node:timers/promises';
 import { Inject, Injectable } from '@nestjs/common';
 import * as Redis from 'ioredis';
 import { DataSource, IsNull, LessThan, QueryFailedError, Not } from 'typeorm';
@@ -11,6 +10,7 @@ import type { SelectQueryBuilder } from 'typeorm';
 import { DI } from '@/di-symbols.js';
 import { MiNoteFavorite, MiNoteReaction, MiUserNotePining } from '@/models/_.js';
 import type { MiMeta, MiNote, NotesRepository } from '@/models/_.js';
+import type { SystemQueue } from '@/core/QueueModule.js';
 import type Logger from '@/logger.js';
 import { bindThis } from '@/decorators.js';
 import { IdService } from '@/core/IdService.js';
@@ -63,6 +63,9 @@ export class CleanRemoteNotesProcessorService {
 
 		@Inject(DI.redis)
 		private redisClient: Redis.Redis,
+
+		@Inject('queue:system')
+		private systemQueue: SystemQueue,
 
 		private idService: IdService,
 		private queueLoggerService: QueueLoggerService,
@@ -240,6 +243,21 @@ export class CleanRemoteNotesProcessorService {
 			};
 		}
 
+		// サーバーの再起動で中断したジョブが再開すると、定期実行と重なることがある。
+		// 同じ範囲を二重に処理するうえ、systemキューのワーカーを占有して他のジョブを止めてしまうため、後から始まった方をやめる
+		const activeJobs = await this.systemQueue.getActive();
+		if (activeJobs.some(activeJob => activeJob.name === job.name && activeJob.id !== job.id)) {
+			this.logger.info('Another cleaning job is already running, skipping...');
+			return {
+				deletedCount: 0,
+				oldest: null,
+				newest: null,
+				cursor: storedCursor,
+				skipped: true,
+				transientErrors: 0,
+			};
+		}
+
 		this.logger.info('cleaning remote notes...');
 
 		const startAt = Date.now();
@@ -394,10 +412,6 @@ export class CleanRemoteNotesProcessorService {
 				windowSize = Math.max(MINIMUM_WINDOW_SIZE, Math.floor(windowSize * 0.5));
 			} else if (windowDuration < 1000) {
 				windowSize = Math.min(MAXIMUM_WINDOW_SIZE, Math.ceil(windowSize * 1.5));
-			}
-
-			if (process.env.NODE_ENV !== 'test') {
-				await setTimeout(Math.min(1000 * 5, windowDuration)); // Wait a moment to avoid overwhelming the db
 			}
 		};
 
