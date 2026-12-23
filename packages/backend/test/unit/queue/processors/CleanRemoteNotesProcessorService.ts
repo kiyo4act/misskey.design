@@ -46,12 +46,15 @@ describe('CleanRemoteNotesProcessorService', () => {
 	let carol: MiUser;
 
 	const meta = new MiMeta();
+	const systemQueue = { getActive: vi.fn() };
 
 	const CURSOR_REDIS_KEY = 'cleanRemoteNotes:cursor';
 	const SCAN_STARTED_AT_REDIS_KEY = 'cleanRemoteNotes:scanStartedAt';
 
 	// Mock job object
 	const createMockJob = () => ({
+		id: 'current',
+		name: 'cleanRemoteNotes',
 		log: vi.fn(),
 		updateProgress: vi.fn(),
 	});
@@ -100,6 +103,10 @@ describe('CleanRemoteNotesProcessorService', () => {
 					CleanRemoteNotesProcessorService,
 					IdService,
 					{
+						provide: 'queue:system',
+						useValue: systemQueue,
+					},
+					{
 						provide: QueueLoggerService,
 						useFactory: () => ({
 							logger: {
@@ -136,6 +143,7 @@ describe('CleanRemoteNotesProcessorService', () => {
 	beforeEach(async () => {
 		// Reset mocks
 		vi.clearAllMocks();
+		systemQueue.getActive.mockResolvedValue([{ id: 'current', name: 'cleanRemoteNotes' }]);
 
 		// Reset cursor in Redis
 		await redisClient.del(CURSOR_REDIS_KEY, SCAN_STARTED_AT_REDIS_KEY);
@@ -175,6 +183,35 @@ describe('CleanRemoteNotesProcessorService', () => {
 				skipped: true,
 				transientErrors: 0,
 			});
+		});
+
+		test('should skip cleaning when another cleaning job is already running', async () => {
+			const cursor = idService.gen(Date.now() - ms('60 days'));
+			await redisClient.set(CURSOR_REDIS_KEY, cursor);
+			const note = await createNote({}, bob, Date.now() - ms('50 days'));
+			systemQueue.getActive.mockResolvedValue([
+				{ id: 'current', name: 'cleanRemoteNotes' },
+				{ id: 'other', name: 'cleanRemoteNotes' },
+			]);
+
+			const result = await service.process(createMockJob() as any);
+
+			expect(result).toMatchObject({ deletedCount: 0, cursor, skipped: true });
+			expect(await notesRepository.existsBy({ id: note.id })).toBe(true);
+			expect(await redisClient.get(CURSOR_REDIS_KEY)).toBe(cursor);
+		});
+
+		test('should not be blocked by other kinds of system jobs', async () => {
+			const note = await createNote({}, bob, Date.now() - ms('50 days'));
+			systemQueue.getActive.mockResolvedValue([
+				{ id: 'current', name: 'cleanRemoteNotes' },
+				{ id: 'other', name: 'tickCharts' },
+			]);
+
+			const result = await service.process(createMockJob() as any);
+
+			expect(result).toMatchObject({ deletedCount: 1, skipped: false });
+			expect(await notesRepository.existsBy({ id: note.id })).toBe(false);
 		});
 
 		test('should return success result when enableRemoteNotesCleaning is true and no notes to clean', async () => {
