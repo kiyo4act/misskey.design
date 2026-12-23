@@ -33,6 +33,7 @@ import { ClientServerService } from './web/ClientServerService.js';
 import { OpenApiServerService } from './api/openapi/OpenApiServerService.js';
 import { OAuth2ProviderService } from './oauth/OAuth2ProviderService.js';
 import { registerHttpAccessLog } from './http-access-log.js';
+import { registerResponseCompression } from './response-compression.js';
 
 const _dirname = fileURLToPath(new URL('.', import.meta.url));
 
@@ -151,6 +152,9 @@ export class ServerService implements OnApplicationShutdown {
 				].join('\n'));
 			});
 		}
+
+		// 本文を記録・差し替えする他の onSend フックより後に実行されるよう、最後に登録する
+		registerResponseCompression(fastify);
 
 		fastify.register(this.apiServerService.createServer, { prefix: '/api' });
 		fastify.register(this.openApiServerService.createServer);
