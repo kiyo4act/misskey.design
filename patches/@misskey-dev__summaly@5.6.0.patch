@@ -1,0 +1,32 @@
+diff --git a/built/index.js b/built/index.js
+index 0311517548d3434f81bdfda5ca3481dec307e0ae..08419af206e537b4d507029bd302465c5ed2693a 100644
+--- a/built/index.js
++++ b/built/index.js
+@@ -4,6 +4,7 @@ import * as cheerio from "cheerio";
+ import escapeRegExp from "escape-regexp";
+ import ipaddr from "ipaddr.js";
+ import { detect } from "chardet";
++import { isUtf8 } from "node:buffer";
+ // \0rolldown/runtime.js
+ var __defProp = Object.defineProperty;
+ var __exportAll = (all, no_symbols) => {
+@@ -64,8 +65,17 @@ const utf8TextDecoder = new TextDecoder("utf-8", { fatal: false });
+ * @param body Body in Buffer
+ * @returns encoding
+ */
+-function detectEncoding(body) {
+-	const detected = detect(body);
++function detectEncoding(rawBody) {
++	const body = Buffer.from(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
++	// chardet は渡した範囲を何度も走査し、大きいページではイベントループを数秒止めるため、必要なときに一部だけ渡す
++	const detectAround = (index) => detect(body.subarray(Math.max(0, index - 1024), index + 32768));
++	if (isUtf8(body)) {
++		// ISO-2022-JP などは UTF-8 としても正しいバイト列なので、切り替えの制御文字があるときだけ判定する
++		const escape = body.indexOf("\x1B$");
++		const detected = escape === -1 ? null : detectAround(escape);
++		return detected?.startsWith("ISO-2022-") ? detected.toLowerCase() : "utf-8";
++	}
++	const detected = detectAround(body.findIndex((byte) => byte >= 128));
+ 	if (detected != null) return detected.toLowerCase();
+ 	const matchMeta = body.toString().match(regCharset);
+ 	if (matchMeta) {
