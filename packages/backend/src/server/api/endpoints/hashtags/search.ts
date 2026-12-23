@@ -44,7 +44,6 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			const hashtags = await this.hashtagsRepository.createQueryBuilder('tag')
 				.where('tag.name like :q', { q: sqlLikeEscape(ps.query.toLowerCase()) + '%' })
 				.orderBy('tag.mentionedLocalUsersCount', 'DESC')
-				.groupBy('tag.id')
 				.limit(ps.limit)
 				.offset(ps.offset)
 				.getMany();
