@@ -160,6 +160,50 @@ describe('ThemeManager', () => {
 		assert.strictEqual(window.localStorage.getItem('themeId'), replacementTheme.id);
 	});
 
+	// サーバーのデフォルトテーマには id が付いていないことがある
+	describe('id の無いテーマ', () => {
+		const withoutId = (theme: Theme): Theme => {
+			const { id, ...rest } = cloneTheme(theme);
+			return rest as Theme;
+		};
+
+		test('前回の訪問で保存されたキャッシュがあっても適用される', async () => {
+			const theme = withoutId(previewTheme);
+
+			const { themeManager: firstVisit } = await loadThemeModule();
+			firstVisit.updateTheme(theme);
+
+			const { themeManager: secondVisit } = await loadThemeModule();
+			secondVisit.updateTheme(theme);
+
+			assert.isNotNull(secondVisit.currentCompiledTheme);
+			assert.strictEqual(secondVisit.currentCompiledTheme?.fg, firstVisit.currentCompiledTheme?.fg);
+		});
+
+		test('別の id の無いテーマに切り替えられる', async () => {
+			const { themeManager } = await loadThemeModule();
+
+			themeManager.updateTheme(withoutId(primaryTheme));
+			assert.strictEqual(document.documentElement.dataset.colorScheme, 'light');
+
+			themeManager.updateTheme(withoutId(replacementTheme));
+			assert.strictEqual(document.documentElement.dataset.colorScheme, 'dark');
+		});
+	});
+
+	test('同じテーマで更新しても再適用しない', async () => {
+		const { themeManager } = await loadThemeModule();
+		let changed = 0;
+		themeManager.on('themeChanged', () => {
+			changed++;
+		});
+
+		themeManager.updateTheme(primaryTheme);
+		themeManager.updateTheme(primaryTheme);
+
+		assert.strictEqual(changed, 1);
+	});
+
 	test('themeChanging と themeChanged はプレビュー適用と復帰のたびに発火する', async () => {
 		const { themeManager } = await loadThemeModule();
 		const events: string[] = [];

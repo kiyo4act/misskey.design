@@ -56,7 +56,8 @@ class ThemeManager extends EventEmitter<ThemeManagerEvents> {
 
 	/** テーマを更新し、同時に適用します。 */
 	public updateTheme(newTheme: Theme) {
-		if (newTheme.id === this.theme?.id && version === miLocalStorage.getItem('themeCachedVersion')) return; // 変更なし
+		// サーバーのデフォルトテーマなど、idの無いテーマ同士は同じかどうか判断できないため省略しない
+		if (newTheme.id != null && newTheme.id === this.theme?.id && version === miLocalStorage.getItem('themeCachedVersion')) return; // 変更なし
 
 		this.isPreviewMode = false;
 
