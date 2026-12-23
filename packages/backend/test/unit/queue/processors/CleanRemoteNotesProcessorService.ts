@@ -7,6 +7,7 @@ import { describe, expect, test, beforeAll, afterAll, beforeEach, afterEach, vi 
 import { Test, TestingModule } from '@nestjs/testing';
 import * as Redis from 'ioredis';
 import ms from 'ms';
+import { QueryFailedError, SelectQueryBuilder } from 'typeorm';
 import {
 	type MiNote,
 	type MiUser,
@@ -47,6 +48,7 @@ describe('CleanRemoteNotesProcessorService', () => {
 	const meta = new MiMeta();
 
 	const CURSOR_REDIS_KEY = 'cleanRemoteNotes:cursor';
+	const SCAN_STARTED_AT_REDIS_KEY = 'cleanRemoteNotes:scanStartedAt';
 
 	// Mock job object
 	const createMockJob = () => ({
@@ -136,7 +138,7 @@ describe('CleanRemoteNotesProcessorService', () => {
 		vi.clearAllMocks();
 
 		// Reset cursor in Redis
-		await redisClient.del(CURSOR_REDIS_KEY);
+		await redisClient.del(CURSOR_REDIS_KEY, SCAN_STARTED_AT_REDIS_KEY);
 
 		// Set default meta values
 		meta.enableRemoteNotesCleaning = true;
@@ -216,7 +218,8 @@ describe('CleanRemoteNotesProcessorService', () => {
 				deletedCount: 2,
 				oldest: idService.parse(remoteNotes[3].id).date.getTime(),
 				newest: idService.parse(remoteNotes[2].id).date.getTime(),
-				cursor: null,
+				// 末尾に到達しても、次回はその続きから始める
+				cursor: [remoteNotes[2].id, localNotes[1].id].sort().at(-1),
 				skipped: false,
 				transientErrors: 0,
 			});
@@ -673,10 +676,10 @@ describe('CleanRemoteNotesProcessorService', () => {
 		});
 	});
 
-	// region cursor / iteration (CleanRemoteNotesProcessorService.ts:99-107 minId, :302 cursor advance)
+	// region cursor / iteration
 	// Verifies:
 	//   1. The minId scan finds the oldest deletable note among irrelevant ones
-	//   2. The main loop iterates multiple times when notes exceed currentLimit
+	//   2. The main loop iterates multiple times when notes exceed the window size
 	//   3. The cursor (cursorLeft) advances past unremovable trees and reaches deletables
 	//      on the other side of the ID space
 	describe('advanced - cursor and iteration', () => {
@@ -688,8 +691,8 @@ describe('CleanRemoteNotesProcessorService', () => {
 				(call: unknown[]) => typeof call[0] === 'string' && BATCH_LOG_RE.test(call[0] as string),
 			).length;
 
-		// 初期 currentLimit (100) を超えるノートでループが複数回回ることを検証
-		test('should iterate multiple times when notes exceed currentLimit', async () => {
+		// 1度に走査する数の初期値 (100) を超えるノートでループが複数回回ることを検証
+		test('should iterate multiple times when notes exceed the window size', async () => {
 			const AMOUNT = 350;
 			const oldTime = Date.now() - ms(`${meta.remoteNotesCleaningExpiryDaysForEachNotes} days`) - 1000;
 			for (let i = 0; i < AMOUNT; i++) {
@@ -702,17 +705,15 @@ describe('CleanRemoteNotesProcessorService', () => {
 			expect(result.deletedCount).toBe(AMOUNT);
 			expect(result.skipped).toBe(false);
 
-			// バッチログが少なくとも 2 回（最低 currentLimit * 2 = 200 < 350 なので2回以上）
+			// バッチログが少なくとも 2 回（100 + 150 < 350 なので3回以上）
 			expect(countBatchLogs(job)).toBeGreaterThanOrEqual(2);
 
 			const remainingNotes = await notesRepository.find();
 			expect(remainingNotes.length).toBe(0);
 		}, 30 * 1000);
 
-		// カーソルが「base には乗るが anti-join で残る」ブロックを通過して先の削除対象に到達することを検証
-		// 注: clippedCount > 0 のような「base クエリで除外」される条件だと base に乗らずカーソルへの影響が見えないため、
-		//     ここでは「base 自体は removalCriteria を満たすが、その子孫が unremovable のためツリーごと anti-join」を作る
-		test('should advance cursor past anti-joined trees to reach deletables beyond', async () => {
+		// カーソルが「root 自体は削除してよいが、子孫に残すべきノートがあるためツリーごと残る」ブロックを通過して、先の削除対象に到達することを検証
+		test('should advance cursor past retained trees to reach deletables beyond', async () => {
 			const oldTime = Date.now() - ms(`${meta.remoteNotesCleaningExpiryDaysForEachNotes} days`) - 100000;
 
 			// ブロック A: 削除対象 50 件（最古 ID 群）
@@ -721,8 +722,7 @@ describe('CleanRemoteNotesProcessorService', () => {
 				blockA.push(await createNote({}, bob, oldTime - 50000 - i));
 			}
 
-			// ブロック B: anti-join される 50 ツリー（base 自体は removalCriteria を満たす root + clip 済み reply）
-			//   root は base 候補になるためカーソル前進に効くが、ツリーは isRemovable=FALSE で削除されない
+			// ブロック B: 残る 50 ツリー（それ自体は削除してよい root + clip 済み reply）
 			const blockBRoots: MiNote[] = [];
 			const blockBReplies: MiNote[] = [];
 			for (let i = 0; i < 50; i++) {
@@ -779,7 +779,7 @@ describe('CleanRemoteNotesProcessorService', () => {
 			}
 
 			// 古いリプライ 50 件（replyId IS NOT NULL なので minId 対象外）
-			//   親は新しいので、これら自体は CTE の base にもならない
+			//   親は新しいので、これら自体は走査の起点にもならない
 			const parent = await createNote({}, bob);
 			for (let i = 0; i < 50; i++) {
 				await createNote({ replyId: parent.id }, bob, oldTime - 100 - i);
@@ -831,11 +831,11 @@ describe('CleanRemoteNotesProcessorService', () => {
 				expect(remainingNotes.some(r => r.id === n.id)).toBe(true);
 			});
 
-			// 反復しないと交互配置をすべて捌けない（初期 currentLimit=100 < 250）
+			// 反復しないと交互配置をすべて捌けない（初期値 100 < 250）
 			expect(countBatchLogs(job)).toBeGreaterThanOrEqual(2);
 		}, 30 * 1000);
 
-		// 各バッチ内の最大 isBase ID が次バッチの cursorLeft になることを確認
+		// 各バッチで読んだ最後のノートの ID が次バッチの cursorLeft になることを確認
 		test('should not reprocess notes from a previous batch (cursor monotonicity)', async () => {
 			const AMOUNT = 250;
 			const oldTime = Date.now() - ms(`${meta.remoteNotesCleaningExpiryDaysForEachNotes} days`) - 1000;
@@ -873,16 +873,40 @@ describe('CleanRemoteNotesProcessorService', () => {
 	describe('advanced - cursor persistence', () => {
 		const oldTimeBase = () => Date.now() - ms(`${meta.remoteNotesCleaningExpiryDaysForEachNotes} days`) - 10000;
 
-		test('should clear the stored cursor once the scan reaches the end', async () => {
-			await createNote({}, bob, oldTimeBase());
+		test('should continue from the end of the previous scan and only process newly expired notes', async () => {
+			// 前回の走査で残したノート。後から条件が変わっても、次の先頭からの走査までは読み直さない
+			const kept = await createNote({ clippedCount: 1 }, bob, oldTimeBase());
 
-			const job = createMockJob();
-			const result = await service.process(job as any);
+			const first = await service.process(createMockJob() as any);
+			expect(first.deletedCount).toBe(0);
+			expect(first.cursor).toBe(kept.id);
+			expect(await redisClient.get(CURSOR_REDIS_KEY)).toBe(kept.id);
 
-			expect(result.deletedCount).toBe(1);
-			// 末尾まで到達したので次回は先頭から
-			expect(result.cursor).toBe(null);
+			await notesRepository.update(kept.id, { clippedCount: 0 });
+			const newlyExpired = await createNote({}, bob, oldTimeBase() + 5000);
+
+			const second = await service.process(createMockJob() as any);
+			expect(second.deletedCount).toBe(1);
+			expect(second.cursor).toBe(newlyExpired.id);
+			expect((await notesRepository.find()).map(n => n.id)).toEqual([kept.id]);
+		});
+
+		test('should start over from the beginning when enough time has passed since the last full scan', async () => {
+			const kept = await createNote({ clippedCount: 1 }, bob, oldTimeBase());
+			await service.process(createMockJob() as any);
+			await notesRepository.update(kept.id, { clippedCount: 0 });
+
+			await redisClient.set(SCAN_STARTED_AT_REDIS_KEY, Date.now() - ms('31 days'));
+
+			// 末尾まで到達したところで走査位置を捨て、その次の回に先頭から走査する
+			const second = await service.process(createMockJob() as any);
+			expect(second.deletedCount).toBe(0);
+			expect(second.cursor).toBe(null);
 			expect(await redisClient.get(CURSOR_REDIS_KEY)).toBe(null);
+
+			const third = await service.process(createMockJob() as any);
+			expect(third.deletedCount).toBe(1);
+			expect(Number(await redisClient.get(SCAN_STARTED_AT_REDIS_KEY))).toBeGreaterThan(Date.now() - ms('1 minute'));
 		});
 
 		test('should resume from the stored cursor and leave notes before it untouched', async () => {
@@ -1046,7 +1070,7 @@ describe('CleanRemoteNotesProcessorService', () => {
 			expect(remainingNotes.some(n => n.id === reply.id)).toBe(true);
 		});
 
-		// リプライにローカルリアクション → 親（root）も anti-join により残る
+		// リプライにローカルリアクション → 親（root）も残る
 		test('should retain whole tree when a reply has a local user reaction', async () => {
 			const job = createMockJob();
 			const oldTime = Date.now() - ms(`${meta.remoteNotesCleaningExpiryDaysForEachNotes} days`) - 1000;
@@ -1169,7 +1193,126 @@ describe('CleanRemoteNotesProcessorService', () => {
 		});
 	});
 
-	// region maxDuration cutoff (CleanRemoteNotesProcessorService.ts:200-204)
+	// 引用つきの返信のように、複数のツリーに属するノートの扱い
+	describe('advanced - notes that belong to multiple trees', () => {
+		const oldTime = () => Date.now() - ms(`${meta.remoteNotesCleaningExpiryDaysForEachNotes} days`) - 100000;
+
+		test('should delete all trees joined by a quoting reply when none of them has to be kept', async () => {
+			const rootA = await createNote({}, bob, oldTime());
+			const rootB = await createNote({}, carol, oldTime() + 1000);
+			await createNote({ replyId: rootA.id, renoteId: rootB.id }, bob, oldTime() + 2000);
+
+			const result = await service.process(createMockJob() as any);
+
+			expect(result.deletedCount).toBe(3);
+			expect(await notesRepository.count()).toBe(0);
+		});
+
+		test('should judge each tree independently when they share a quoting reply', async () => {
+			const rootA = await createNote({}, bob, oldTime());
+			const rootB = await createNote({}, carol, oldTime() + 1000);
+			const joint = await createNote({ replyId: rootA.id, renoteId: rootB.id }, bob, oldTime() + 2000);
+			const localReplyToB = await createNote({ replyId: rootB.id }, alice, oldTime() + 3000);
+
+			const result = await service.process(createMockJob() as any);
+
+			// joint は rootA のツリーの一部として削除してよいが、rootB のツリーは残す
+			expect(result.deletedCount).toBe(2);
+			expect((await notesRepository.find()).map(n => n.id).sort()).toEqual([rootB.id, localReplyToB.id].sort());
+			expect(await notesRepository.findOneBy({ id: joint.id })).toBeNull();
+		});
+
+		test('should keep every tree that contains a protected quoting reply', async () => {
+			const rootA = await createNote({}, bob, oldTime());
+			const rootB = await createNote({}, carol, oldTime() + 1000);
+			const joint = await createNote({ replyId: rootA.id, renoteId: rootB.id }, bob, oldTime() + 2000);
+			const localReplyToJoint = await createNote({ replyId: joint.id }, alice, oldTime() + 3000);
+			const unrelated = await createNote({}, bob, oldTime() + 4000);
+
+			const result = await service.process(createMockJob() as any);
+
+			expect(result.deletedCount).toBe(1);
+			expect((await notesRepository.find()).map(n => n.id).sort()).toEqual([rootA.id, rootB.id, joint.id, localReplyToJoint.id].sort());
+			expect(await notesRepository.findOneBy({ id: unrelated.id })).toBeNull();
+		});
+
+		// 片方のルートから先にたどり終えたノートでも、あとから別のルートからたどれたら、そのルートも残す
+		test('should keep both trees when a shared note is reached at different depths', async () => {
+			const rootA = await createNote({}, bob, oldTime());
+			const rootB = await createNote({}, carol, oldTime() + 1000);
+			const replyB1 = await createNote({ replyId: rootB.id }, bob, oldTime() + 2000);
+			const replyB2 = await createNote({ replyId: replyB1.id }, bob, oldTime() + 3000);
+			const joint = await createNote({ replyId: rootA.id, renoteId: replyB2.id }, carol, oldTime() + 4000);
+			const below = await createNote({ replyId: joint.id }, bob, oldTime() + 5000);
+			await noteFavoritesRepository.insert({ id: idService.gen(), userId: alice.id, noteId: below.id });
+
+			const result = await service.process(createMockJob() as any);
+
+			expect(result.deletedCount).toBe(0);
+			expect((await notesRepository.find()).map(n => n.id).sort()).toEqual([rootA.id, rootB.id, replyB1.id, replyB2.id, joint.id, below.id].sort());
+		});
+
+		test('should keep the whole tree when only the deepest note joined from another branch is protected', async () => {
+			const root = await createNote({}, bob, oldTime());
+			const reply = await createNote({ replyId: root.id }, carol, oldTime() + 1000);
+			const renote = await createNote({ renoteId: root.id }, bob, oldTime() + 2000);
+			const joint = await createNote({ replyId: reply.id, renoteId: renote.id }, carol, oldTime() + 3000);
+			const deepest = await createNote({ replyId: joint.id }, alice, oldTime() + 4000);
+
+			const result = await service.process(createMockJob() as any);
+
+			expect(result.deletedCount).toBe(0);
+			expect((await notesRepository.find()).map(n => n.id).sort()).toEqual([root.id, reply.id, renote.id, joint.id, deepest.id].sort());
+		});
+	});
+
+	describe('advanced - statement timeout', () => {
+		const createTimeoutError = () => new QueryFailedError('', [], Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }));
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+		});
+
+		test('should split the chunk and delete everything else when deleting a specific note always times out', async () => {
+			const oldTime = Date.now() - ms(`${meta.remoteNotesCleaningExpiryDaysForEachNotes} days`) - 100000;
+			const notes: MiNote[] = [];
+			for (let i = 0; i < 30; i++) notes.push(await createNote({}, bob, oldTime + i));
+			const heavy = notes[17];
+
+			const originalDelete = notesRepository.delete.bind(notesRepository);
+			vi.spyOn(notesRepository, 'delete').mockImplementation(async ids => {
+				if ((ids as string[]).includes(heavy.id)) throw createTimeoutError();
+				return originalDelete(ids);
+			});
+
+			const result = await service.process(createMockJob() as any);
+
+			expect(result.deletedCount).toBe(29);
+			expect((await notesRepository.find()).map(n => n.id)).toEqual([heavy.id]);
+		});
+
+		test('should keep a note whose protection could not be checked in time', async () => {
+			const oldTime = Date.now() - ms(`${meta.remoteNotesCleaningExpiryDaysForEachNotes} days`) - 100000;
+			const root = await createNote({}, bob, oldTime);
+			const heavyReply = await createNote({ replyId: root.id }, carol, oldTime + 1000);
+			const other = await createNote({}, bob, oldTime + 2000);
+
+			const original = SelectQueryBuilder.prototype.getRawMany;
+			vi.spyOn(SelectQueryBuilder.prototype, 'getRawMany').mockImplementation(async function (this: SelectQueryBuilder<any>) {
+				const isReactionQuery = this.expressionMap.mainAlias?.name === 'reaction';
+				if (isReactionQuery && (this.getParameters().noteIds as string[]).includes(heavyReply.id)) throw createTimeoutError();
+				return original.call(this);
+			});
+
+			const result = await service.process(createMockJob() as any);
+
+			expect(result.deletedCount).toBe(1);
+			expect((await notesRepository.find()).map(n => n.id).sort()).toEqual([root.id, heavyReply.id].sort());
+			expect(await notesRepository.findOneBy({ id: other.id })).toBeNull();
+		});
+	});
+
+	// region maxDuration cutoff
 	describe('advanced - maxDuration', () => {
 		test('should stop processing when maxDuration is reached', async () => {
 			// 6ms 程度。初回バッチ後にループ先頭の経過時間チェックで必ず超過する
@@ -1197,7 +1340,7 @@ describe('CleanRemoteNotesProcessorService', () => {
 		}, 30 * 1000);
 	});
 
-	// region early return / dynamic config (CleanRemoteNotesProcessorService.ts:99-117 / 188-192)
+	// region early return / dynamic config
 	describe('advanced - early return / dynamic config', () => {
 		// minId クエリが対象ノートを見つけられない → 即 early return
 		test('should early-return when no old root remote note exists (only new root with old descendants)', async () => {
@@ -1207,7 +1350,7 @@ describe('CleanRemoteNotesProcessorService', () => {
 
 			// 新しい root（残る）
 			const newRoot = await createNote({}, bob, newTime);
-			// 古い reply（root が新しいので CTE に乗らない）
+			// 古い reply（root が新しいので起点からたどれない）
 			const oldReply = await createNote({ replyId: newRoot.id }, carol, oldTime);
 
 			const result = await service.process(job as any);
@@ -1226,7 +1369,7 @@ describe('CleanRemoteNotesProcessorService', () => {
 			expect(remainingNotes.some(n => n.id === oldReply.id)).toBe(true);
 		});
 
-		// 古い root の親が全部 unremovable（クリップ済み） → minId は見つかるが CTE 空、ループ即終了
+		// 古い root の親が全部 unremovable（クリップ済み） → minId は見つかるが、何も削除せずに終わる
 		test('should exit loop when all old root notes are unremovable', async () => {
 			const job = createMockJob();
 			const oldTime = Date.now() - ms(`${meta.remoteNotesCleaningExpiryDaysForEachNotes} days`) - 1000;

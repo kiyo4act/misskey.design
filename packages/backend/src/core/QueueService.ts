@@ -87,8 +87,8 @@ const REPEATABLE_SYSTEM_JOB_DEF = [{
 	pattern: '30 * * * *',
 }, {
 	name: 'cleanRemoteNotes',
-	// 毎日午前4時に起動(最も人の少ない時間帯)
-	pattern: '0 4 * * *',
+	// 毎日、人の少ない時間帯(日本時間の午前2時)に起動
+	pattern: '0 17 * * *',
 }];
 
 function parseRedisInfo(infoText: string): Record<string, string> {

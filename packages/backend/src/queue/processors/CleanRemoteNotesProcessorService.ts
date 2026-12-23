@@ -7,7 +7,9 @@ import { setTimeout } from 'node:timers/promises';
 import { Inject, Injectable } from '@nestjs/common';
 import * as Redis from 'ioredis';
 import { DataSource, IsNull, LessThan, QueryFailedError, Not } from 'typeorm';
+import type { SelectQueryBuilder } from 'typeorm';
 import { DI } from '@/di-symbols.js';
+import { MiNoteFavorite, MiNoteReaction, MiUserNotePining } from '@/models/_.js';
 import type { MiMeta, MiNote, NotesRepository } from '@/models/_.js';
 import type Logger from '@/logger.js';
 import { bindThis } from '@/decorators.js';
@@ -19,6 +21,31 @@ import type * as Bull from 'bullmq';
 // Redisが飛んだ場合は先頭からやり直すだけで、データ不整合は起きない
 const CURSOR_REDIS_KEY = 'cleanRemoteNotes:cursor';
 const CURSOR_ORIGIN = '0';
+
+// 先頭からの走査を始めた日時
+const SCAN_STARTED_AT_REDIS_KEY = 'cleanRemoteNotes:scanStartedAt';
+
+// 末尾まで走査し終えても、次回はその続き(新しく保持期間を過ぎたノート)だけを処理する。
+// 残すことになったノートを毎回読み直すのは負荷が高いため、先頭からの走査はこの間隔でだけ行う
+const FULL_SCAN_INTERVAL = 1000 * 60 * 60 * 24 * 30;
+
+// 1度に走査するノートの数。処理にかかった時間に応じて増減させる
+const INITIAL_WINDOW_SIZE = 100;
+const MINIMUM_WINDOW_SIZE = 10;
+const MAXIMUM_WINDOW_SIZE = 5000;
+
+// 1つのクエリに指定するノートの数
+const SELECT_CHUNK_SIZE = 500;
+const DELETE_CHUNK_SIZE = 200;
+
+type NoteRow = Pick<MiNote, 'id' | 'replyId' | 'renoteId'> & {
+	/** ノート自体の情報だけで判断できる範囲で、削除してよいかどうか */
+	isRemovable: boolean;
+};
+
+function isStatementTimeout(e: unknown): boolean {
+	return e instanceof QueryFailedError && e.driverError?.code === '57014';
+}
 
 @Injectable()
 export class CleanRemoteNotesProcessorService {
@@ -50,6 +77,133 @@ export class CleanRemoteNotesProcessorService {
 		const cursorTs = this.idService.parse(cursorLeft).date.getTime();
 
 		return ((cursorTs - minTs) / (maxTs - minTs)) * 100;
+	}
+
+	/**
+	 * ノートのIDを指定するクエリを、適当な数に分けて実行する。
+	 * タイムアウトした場合はさらに細かく分けてやり直し、1件だけにしても終わらなかったIDは unresolved として返す
+	 */
+	@bindThis
+	private async queryByNoteIds<T>(noteIds: MiNote['id'][], chunkSize: number, query: (noteIds: MiNote['id'][]) => Promise<T[]>): Promise<{
+		rows: T[];
+		unresolved: MiNote['id'][];
+	}> {
+		const rows: T[] = [];
+		const unresolved: MiNote['id'][] = [];
+
+		for (let i = 0; i < noteIds.length; i += chunkSize) {
+			const chunk = noteIds.slice(i, i + chunkSize);
+			try {
+				for (const row of await query(chunk)) rows.push(row);
+			} catch (e) {
+				if (!isStatementTimeout(e)) throw e;
+
+				if (chunk.length === 1) {
+					unresolved.push(chunk[0]);
+				} else {
+					const retried = await this.queryByNoteIds(chunk, Math.ceil(chunk.length / 4), query);
+					for (const row of retried.rows) rows.push(row);
+					for (const id of retried.unresolved) unresolved.push(id);
+				}
+			}
+		}
+
+		return { rows, unresolved };
+	}
+
+	@bindThis
+	private createNoteRowQuery(): SelectQueryBuilder<MiNote> {
+		return this.notesRepository.createQueryBuilder('note')
+			.select('note.id', 'id')
+			.addSelect('note.replyId', 'replyId')
+			.addSelect('note.renoteId', 'renoteId')
+			.addSelect('(note."userHost" IS NOT NULL AND note."clippedCount" = 0 AND note."pageCount" = 0)', 'isRemovable');
+	}
+
+	/**
+	 * ピン留め・お気に入り・ローカルユーザーのリアクションのいずれかがあり、残すべきノートを探す。
+	 * 確認しきれなかったノートも残す
+	 */
+	@bindThis
+	private async findProtectedNoteIds(noteIds: MiNote['id'][]): Promise<Set<MiNote['id']>> {
+		const queries: ((noteIds: MiNote['id'][]) => Promise<{ noteId: MiNote['id'] }[]>)[] = [
+			noteIds => this.db.createQueryBuilder(MiUserNotePining, 'pining')
+				.select('pining.noteId', 'noteId')
+				.where('pining.noteId = ANY(:noteIds)', { noteIds })
+				.getRawMany(),
+			noteIds => this.db.createQueryBuilder(MiNoteFavorite, 'favorite')
+				.select('favorite.noteId', 'noteId')
+				.where('favorite.noteId = ANY(:noteIds)', { noteIds })
+				.getRawMany(),
+			noteIds => this.db.createQueryBuilder(MiNoteReaction, 'reaction')
+				.select('DISTINCT reaction.noteId', 'noteId')
+				.innerJoin('reaction.user', 'user')
+				.where('reaction.noteId = ANY(:noteIds)', { noteIds })
+				.andWhere('user.host IS NULL')
+				.getRawMany(),
+		];
+
+		const protectedNoteIds = new Set<MiNote['id']>();
+		for (const query of queries) {
+			const { rows, unresolved } = await this.queryByNoteIds(noteIds.filter(id => !protectedNoteIds.has(id)), SELECT_CHUNK_SIZE, query);
+			for (const { noteId } of rows) protectedNoteIds.add(noteId);
+			for (const id of unresolved) protectedNoteIds.add(id);
+		}
+		return protectedNoteIds;
+	}
+
+	/**
+	 * 返信でもリノートでもないノート(ルート)を起点に返信・リノートをたどり、削除してよいノートのIDを返す。
+	 * たどった先に1つでも残すべきノートがあれば、そのルートからたどれるノートはまとめて残す。
+	 *
+	 * 条件をすべて1つのSQLにまとめると、件数によってはDBがリアクションなどのテーブル全体を読む実行計画を選んでしまう。
+	 * そのため、対象のIDを必ず指定する単純なクエリに分けている
+	 *
+	 * @returns 途中で中断しても残りを次の走査で見つけられるよう、返信・リノートがその元より先に並ぶ
+	 */
+	@bindThis
+	private async findRemovableNoteIds(rootIds: MiNote['id'][], newestLimit: MiNote['id']): Promise<MiNote['id'][]> {
+		// 引用つきの返信などは、複数のルートからたどれる
+		const rootIdsOf = new Map<MiNote['id'], Set<MiNote['id']>>(rootIds.map(id => [id, new Set([id])]));
+		const retainedRootIds = new Set<MiNote['id']>();
+
+		const retain = (noteId: MiNote['id']) => {
+			for (const rootId of rootIdsOf.get(noteId)!) retainedRootIds.add(rootId);
+		};
+		// 残すと決まったルートからしかたどれないノートは、それ以上調べなくてよい
+		const isRemovable = (noteId: MiNote['id']) => !rootIdsOf.get(noteId)!.isSubsetOf(retainedRootIds);
+
+		let frontier = rootIds;
+		while (frontier.length > 0) {
+			for (const id of await this.findProtectedNoteIds(frontier)) retain(id);
+
+			const next = new Set<MiNote['id']>();
+
+			// replyId と renoteId は別々のインデックスを使うため、条件をORでつながず2回に分けて探す
+			for (const column of ['replyId', 'renoteId'] as const) {
+				const { rows, unresolved } = await this.queryByNoteIds(
+					frontier.filter(isRemovable),
+					SELECT_CHUNK_SIZE,
+					noteIds => this.createNoteRowQuery().where(`note.${column} = ANY(:noteIds)`, { noteIds }).getRawMany<NoteRow>(),
+				);
+
+				for (const id of unresolved) retain(id);
+
+				for (const row of rows) {
+					const known = rootIdsOf.get(row.id) ?? new Set();
+					const merged = known.union(rootIdsOf.get(row[column]!)!);
+					if (merged.size === known.size) continue;
+
+					rootIdsOf.set(row.id, merged);
+					next.add(row.id);
+					if (!row.isRemovable || row.id >= newestLimit) retain(row.id);
+				}
+			}
+
+			frontier = [...next].filter(isRemovable);
+		}
+
+		return [...rootIdsOf.keys()].filter(isRemovable).reverse();
 	}
 
 	@bindThis
@@ -90,25 +244,6 @@ export class CleanRemoteNotesProcessorService {
 
 		const startAt = Date.now();
 
-		//#region queries
-
-		// The condition for removing the notes.
-		// The note must be:
-		// - old enough (older than the newestLimit)
-		// - a remote note (userHost is not null).
-		// - not have clipped
-		// - not have pinned on the user profile
-		// - not has been favorite by any user
-		const removalCriteria = [
-			'note."id" < :newestLimit',
-			'note."clippedCount" = 0',
-			'note."pageCount" = 0',
-			'note."userHost" IS NOT NULL',
-			'NOT EXISTS (SELECT 1 FROM user_note_pining WHERE "noteId" = note."id")',
-			'NOT EXISTS (SELECT 1 FROM note_favorite WHERE "noteId" = note."id")',
-			'NOT EXISTS (SELECT 1 FROM note_reaction INNER JOIN "user" ON note_reaction."userId" = "user".id WHERE note_reaction."noteId" = note."id" AND "user"."host" IS NULL)',
-		].join(' AND ');
-
 		const minId = (await this.notesRepository.createQueryBuilder('note')
 			.select('MIN(note.id)', 'minId')
 			.where({
@@ -132,80 +267,35 @@ export class CleanRemoteNotesProcessorService {
 			};
 		}
 
-		// start with a conservative limit and adjust it based on the query duration
-		const minimumLimit = 10;
-		let currentLimit = 100;
+		let windowSize = INITIAL_WINDOW_SIZE;
 
 		let cursorLeft = (storedCursor !== null && storedCursor < initialConfig.newestLimit) ? storedCursor : CURSOR_ORIGIN;
 		if (cursorLeft !== CURSOR_ORIGIN) {
 			job.log(`Resuming from the cursor left by a previous run: ${cursorLeft}`);
 		}
 
-		// 末尾まで到達したら保存済みカーソルを捨て、次回の実行を先頭から始める
-		// クリップ解除やお気に入り解除で後から削除可能になったノートを拾い直すために必要
-		const restartFromBeginningNextTime = async () => {
+		let scanStartedAt = Number(await this.redisClient.get(SCAN_STARTED_AT_REDIS_KEY));
+		if (cursorLeft === CURSOR_ORIGIN || !scanStartedAt) {
+			scanStartedAt = startAt;
+			await this.redisClient.set(SCAN_STARTED_AT_REDIS_KEY, scanStartedAt);
+		}
+
+		// クリップ解除やお気に入り解除で後から削除可能になったノートを拾い直すために、ときどき先頭から走査し直す
+		const finishScan = async () => {
+			if (Date.now() - scanStartedAt < FULL_SCAN_INTERVAL) {
+				job.log('No more notes to clean. The next run will continue from here.');
+				return;
+			}
+
+			job.log('No more notes to clean. The next run will start from the beginning.');
 			await this.redisClient.del(CURSOR_REDIS_KEY);
 			cursorLeft = CURSOR_ORIGIN;
 		};
 
-		const candidateNotesCteName = 'candidate_notes';
-
-		// tree walk down all root notes, short-circuit when the first unremovable note is found
-		const candidateNotesQueryBase = this.notesRepository.createQueryBuilder('note')
-			.select('note."id"', 'id')
-			.addSelect('note."replyId"', 'replyId')
-			.addSelect('note."renoteId"', 'renoteId')
-			.addSelect('note."id"', 'rootId')
-			.addSelect('TRUE', 'isRemovable')
-			.addSelect('TRUE', 'isBase')
-			.where('note."id" > :cursorLeft')
-			.andWhere(removalCriteria)
-			.andWhere({ replyId: IsNull(), renoteId: IsNull() });
-
-		const candidateNotesQueryInductive = this.notesRepository.createQueryBuilder('note')
-			.select('note.id', 'id')
-			.addSelect('note."replyId"', 'replyId')
-			.addSelect('note."renoteId"', 'renoteId')
-			.addSelect('parent."rootId"', 'rootId')
-			.addSelect(removalCriteria, 'isRemovable')
-			.addSelect('FALSE', 'isBase')
-			.innerJoin(candidateNotesCteName, 'parent', 'parent."id" = note."replyId" OR parent."id" = note."renoteId"')
-			.where('parent."isRemovable" = TRUE');
-
-		// A note tree can be deleted if there are no unremovable rows with the same rootId.
-		//
-		// `candidate_notes` will have the following structure after recursive query (some columns omitted):
-		// After performing a LEFT JOIN with `candidate_notes` as `unremovable`,
-		// the note tree containing unremovable notes will be anti-joined.
-		// For removable rows, the `unremovable` columns will have `NULL` values.
-		// | id  | rootId | isRemovable |
-		// |-----|--------|-------------|
-		// | aaa | aaa    | TRUE        |
-		// | bbb | aaa    | FALSE       |
-		// | ccc | aaa    | FALSE       |
-		// | ddd | ddd    | TRUE        |
-		// | eee | ddd    | TRUE        |
-		// | fff | fff    | TRUE        |
-		// | ggg | ggg    | FALSE       |
-		//
-		const candidateNotesQuery = ({ limit }: { limit: number }) => this.db.createQueryBuilder()
-			.select(`"${candidateNotesCteName}"."id"`, 'id')
-			.addSelect('unremovable."id" IS NULL', 'isRemovable')
-			.addSelect(`BOOL_OR("${candidateNotesCteName}"."isBase")`, 'isBase')
-			.addCommonTableExpression(
-				`((SELECT "base".* FROM (${candidateNotesQueryBase.orderBy('note.id', 'ASC').limit(limit).getQuery()}) AS "base") UNION ${candidateNotesQueryInductive.getQuery()})`,
-				candidateNotesCteName,
-				{ recursive: true },
-			)
-			.from(candidateNotesCteName, candidateNotesCteName)
-			.leftJoin(candidateNotesCteName, 'unremovable', `unremovable."rootId" = "${candidateNotesCteName}"."rootId" AND unremovable."isRemovable" = FALSE`)
-			.groupBy(`"${candidateNotesCteName}"."id"`)
-			.addGroupBy('unremovable."id" IS NULL');
-
 		const stats = {
 			deletedCount: 0,
-			oldest: null as number | null,
-			newest: null as number | null,
+			oldest: null as MiNote['id'] | null,
+			newest: null as MiNote['id'] | null,
 		};
 
 		let lowThroughputWarned = false;
@@ -231,7 +321,7 @@ export class CleanRemoteNotesProcessorService {
 
 			const wallClockUsage = elapsed / maxDuration;
 			if (wallClockUsage > 0.5 && progress < 50 && !lowThroughputWarned) {
-				const msg = `Not projected to finish in time! (wall clock usage ${wallClockUsage * 100}% at ${progress}%, current limit ${currentLimit})`;
+				const msg = `Not projected to finish in time! (wall clock usage ${wallClockUsage * 100}% at ${progress}%, window size ${windowSize})`;
 				this.logger.warn(msg);
 				job.log(msg);
 				lowThroughputWarned = true;
@@ -239,111 +329,75 @@ export class CleanRemoteNotesProcessorService {
 			job.updateProgress(progress);
 			//#endregion
 
-			const queryBegin = performance.now();
-			let noteIds = null;
+			const windowBegin = performance.now();
+			let notes: NoteRow[];
 
 			try {
-				noteIds = await candidateNotesQuery({ limit: currentLimit }).setParameters(
-					{ newestLimit, cursorLeft },
-				).getRawMany<{ id: MiNote['id'], isRemovable: boolean, isBase: boolean }>();
+				notes = await this.createNoteRowQuery()
+					.where('note.id > :cursorLeft', { cursorLeft })
+					.andWhere('note.id < :newestLimit', { newestLimit })
+					.orderBy('note.id', 'ASC')
+					.limit(windowSize)
+					.getRawMany<NoteRow>();
 			} catch (e) {
-				if (e instanceof QueryFailedError && e.driverError?.code === '57014') {
-					// Statement timeout (maybe suddenly hit a large note tree), if possible, reduce the limit and try again
-					// if not possible, skip the current batch of notes and find the next root note
-					if (currentLimit <= minimumLimit) {
-						job.log('Local note tree complexity is too high, finding next root note...');
-
-						// This query is only used to advance the cursor past the offending range;
-						// it intentionally omits the heavy NOT EXISTS subqueries in `removalCriteria`
-						// (user_note_pining / note_favorite / note_reaction) which would otherwise
-						// hit the same statement_timeout that triggered this fallback path (#17057).
-						// Strict removability is re-evaluated by the next iteration's CTE query.
-						const idWindow = await this.notesRepository.createQueryBuilder('note')
-							.select('id')
-							.where('note.id > :cursorLeft')
-							.andWhere('note."id" < :newestLimit')
-							.andWhere('note."userHost" IS NOT NULL')
-							.andWhere({ replyId: IsNull(), renoteId: IsNull() })
-							.orderBy('note.id', 'ASC')
-							.limit(minimumLimit + 1)
-							.setParameters({ cursorLeft, newestLimit })
-							.getRawMany<{ id?: MiNote['id'] }>();
-
-						job.log(`Skipped note IDs: ${idWindow.slice(0, minimumLimit).map(id => id.id).join(', ')}`);
-
-						const lastId = idWindow.at(minimumLimit)?.id;
-
-						if (!lastId) {
-							job.log('No more notes to clean. The next run will start from the beginning.');
-							await restartFromBeginningNextTime();
-							break;
-						}
-
-						cursorLeft = lastId;
-
-						// 毎バッチtimeoutし続ける場合、ここを保存しないと一晩ぶんの前進が失われる
-						await this.redisClient.set(CURSOR_REDIS_KEY, cursorLeft);
-						continue;
-					}
-					currentLimit = Math.max(minimumLimit, Math.floor(currentLimit * 0.25));
-					continue;
-				}
-				throw e;
+				if (!isStatementTimeout(e) || windowSize <= MINIMUM_WINDOW_SIZE) throw e;
+				windowSize = Math.max(MINIMUM_WINDOW_SIZE, Math.floor(windowSize * 0.25));
+				continue;
 			}
 
-			if (noteIds.length === 0) {
-				job.log('No more notes to clean. The next run will start from the beginning.');
-				await restartFromBeginningNextTime();
+			if (notes.length === 0) {
+				await finishScan();
 				break;
 			}
 
-			const queryDuration = performance.now() - queryBegin;
-			// try to adjust such that each query takes about 1~5 seconds and reasonable NodeJS heap so the task stays responsive
-			// this should not oscillate..
-			// if (queryDuration > 5000 || noteIds.length > 5000) {
-			// 	currentLimit = Math.floor(currentLimit * 0.5);
-			// } else if (queryDuration < 1000 && noteIds.length < 1000) {
-			// 	currentLimit = Math.floor(currentLimit * 1.5);
-			// }
-			// clamp to a sane range
-			// currentLimit = Math.min(Math.max(currentLimit, minimumLimit), 5000);
+			const removableNoteIds = await this.findRemovableNoteIds(
+				notes.filter(note => note.isRemovable && note.replyId == null && note.renoteId == null).map(note => note.id),
+				newestLimit,
+			);
 
-			const deletableNoteIds = noteIds.filter(result => result.isRemovable).map(result => result.id);
-			if (deletableNoteIds.length > 0) {
+			let deletedCount = 0;
+			const { unresolved } = await this.queryByNoteIds(removableNoteIds, DELETE_CHUNK_SIZE, async noteIds => {
 				try {
-					await this.notesRepository.delete(deletableNoteIds);
-
-					for (const id of deletableNoteIds) {
-						const t = this.idService.parse(id).date.getTime();
-						if (stats.oldest === null || t < stats.oldest) {
-							stats.oldest = t;
-						}
-						if (stats.newest === null || t > stats.newest) {
-							stats.newest = t;
-						}
-					}
-
-					stats.deletedCount += deletableNoteIds.length;
+					await this.notesRepository.delete(noteIds);
 				} catch (e) {
 					// check for integrity violation errors (class 23) that might have occurred between the check and the delete
 					// we can safely continue to the next batch
 					if (e instanceof QueryFailedError && e.driverError?.code?.startsWith('23')) {
 						transientErrors++;
 						job.log(`Error deleting notes: ${e} (transient race condition?)`);
-					} else {
-						throw e;
+						return [];
 					}
+					throw e;
 				}
-			}
 
-			cursorLeft = noteIds.filter(result => result.isBase).reduce((max, { id }) => id > max ? id : max, cursorLeft);
+				deletedCount += noteIds.length;
+				for (const id of noteIds) {
+					if (stats.oldest === null || id < stats.oldest) stats.oldest = id;
+					if (stats.newest === null || id > stats.newest) stats.newest = id;
+				}
+				return [];
+			});
+			if (unresolved.length > 0) {
+				job.log(`Could not delete some notes in time: ${unresolved.join(', ')}`);
+			}
+			stats.deletedCount += deletedCount;
+
+			cursorLeft = notes.at(-1)!.id;
 			// 途中でジョブが落ちても進捗を失わないよう、バッチごとに保存する
 			await this.redisClient.set(CURSOR_REDIS_KEY, cursorLeft);
 
-			job.log(`Deleted ${deletableNoteIds.length} notes; ${Date.now() - batchBeginAt}ms`);
+			job.log(`Deleted ${deletedCount} notes; ${notes.length} scanned; ${Date.now() - batchBeginAt}ms`);
+
+			// 1回の処理が1〜3秒程度になるように調整する
+			const windowDuration = performance.now() - windowBegin;
+			if (windowDuration > 3000) {
+				windowSize = Math.max(MINIMUM_WINDOW_SIZE, Math.floor(windowSize * 0.5));
+			} else if (windowDuration < 1000) {
+				windowSize = Math.min(MAXIMUM_WINDOW_SIZE, Math.ceil(windowSize * 1.5));
+			}
 
 			if (process.env.NODE_ENV !== 'test') {
-				await setTimeout(Math.min(1000 * 5, queryDuration)); // Wait a moment to avoid overwhelming the db
+				await setTimeout(Math.min(1000 * 5, windowDuration)); // Wait a moment to avoid overwhelming the db
 			}
 		};
 
@@ -356,8 +410,8 @@ export class CleanRemoteNotesProcessorService {
 
 		return {
 			deletedCount: stats.deletedCount,
-			oldest: stats.oldest,
-			newest: stats.newest,
+			oldest: stats.oldest !== null ? this.idService.parse(stats.oldest).date.getTime() : null,
+			newest: stats.newest !== null ? this.idService.parse(stats.newest).date.getTime() : null,
 			cursor: cursorLeft === CURSOR_ORIGIN ? null : cursorLeft,
 			skipped: false,
 			transientErrors,
