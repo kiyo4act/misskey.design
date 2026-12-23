@@ -66,3 +66,5 @@ overrides:
 engineStrict: true
 saveExact: true
 shellEmulator: true
+patchedDependencies:
+  '@misskey-dev/summaly@5.6.0': patches/@misskey-dev__summaly@5.6.0.patch
