@@ -245,19 +245,28 @@ export default abstract class Chart<T extends Schema> {
 		return Chart.parseDate(new Date());
 	}
 
-	public static schemaToEntity(name: string, schema: Schema, grouped = false): {
+	public static schemaToEntity(name: string, schema: Schema, grouped = false, options: {
+		/**
+		 * グループを先頭にしたインデックスも作る。
+		 * 日付が先頭のインデックスだけでは、しばらく記録のないグループの最新のログを探すときに
+		 * 他のグループの分まで日付順に読み続けることになるため、グループ(ユーザー等)の数が多いチャートで有効にする
+		 */
+		indexByGroup?: boolean;
+	} = {}): {
 		hour: EntitySchema,
 		day: EntitySchema,
 	} {
+		const getTableName = (span: 'hour' | 'day'): string =>
+			span === 'hour' ? `__chart__${camelToSnake(name)}` :
+			span === 'day' ? `__chart_day__${camelToSnake(name)}` :
+			new Error('not happen') as never;
+
 		const createEntity = (span: 'hour' | 'day'): EntitySchema => new EntitySchema({
 			name:
 				span === 'hour' ? `ChartX${name}` :
 				span === 'day' ? `ChartDayX${name}` :
 				new Error('not happen') as never,
-			tableName:
-				span === 'hour' ? `__chart__${camelToSnake(name)}` :
-				span === 'day' ? `__chart_day__${camelToSnake(name)}` :
-				new Error('not happen') as never,
+			tableName: getTableName(span),
 			columns: {
 				id: {
 					type: 'integer',
@@ -278,7 +287,11 @@ export default abstract class Chart<T extends Schema> {
 			indices: [{
 				columns: grouped ? ['date', 'group'] : ['date'],
 				unique: true,
-			}],
+			}, ...(grouped && options.indexByGroup ? [{
+				// TypeORMが付ける名前は列の順序を区別せず、上のインデックスと衝突するため明示する
+				name: `IDX_${getTableName(span)}_group_date`,
+				columns: ['group', 'date'],
+			}] : [])],
 			uniques: [{
 				columns: grouped ? ['date', 'group'] : ['date'],
 			}],

@@ -26,6 +26,12 @@
         "-c",
         "set -eu; mkdir -p /misskey/.config; printf '%s' \"$MISSKEY_DEFAULT_YML\" > /misskey/.config/default.yml; ./packages/backend/built/misskey migrate; exec ./packages/backend/built/misskey"
       ],
+      "environment": [
+        {
+          "name": "MISSKEY_MIGRATION_CREATE_INDEX_CONCURRENTLY",
+          "value": "1"
+        }
+      ],
       "secrets": [
         {
           "name": "MISSKEY_DEFAULT_YML",
@@ -41,7 +47,7 @@
         "interval": 30,
         "timeout": 10,
         "retries": 3,
-        "startPeriod": 90
+        "startPeriod": 240
       },
       "logConfiguration": {
         "logDriver": "awslogs",

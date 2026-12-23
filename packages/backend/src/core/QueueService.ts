@@ -63,6 +63,10 @@ const REPEATABLE_SYSTEM_JOB_DEF = [{
 	name: 'resyncCharts',
 	pattern: '0 0 * * *',
 }, {
+	name: 'resyncNotesChart',
+	// ノートの全件カウントはDBの負荷が高いため週に1度だけ、人の少ない時間帯(日本時間の日曜午前4時)に行う
+	pattern: '0 19 * * 6',
+}, {
 	name: 'cleanCharts',
 	pattern: '0 0 * * *',
 }, {

@@ -32,10 +32,19 @@ export class ResyncChartsProcessorService {
 		// DBへの同時接続を避けるためにPromise.allを使わずひとつずつ実行する
 		// TODO: ユーザーごとのチャートも更新する
 		// TODO: インスタンスごとのチャートも更新する
+		// ノートのチャートは負荷が高いため processNotes で別に行う
 		await this.driveChart.resync();
-		await this.notesChart.resync();
 		await this.usersChart.resync();
 
 		this.logger.succ('All charts successfully resynced.');
+	}
+
+	@bindThis
+	public async processNotes(): Promise<void> {
+		this.logger.info('Resync notes chart...');
+
+		await this.notesChart.resync();
+
+		this.logger.succ('Notes chart successfully resynced.');
 	}
 }

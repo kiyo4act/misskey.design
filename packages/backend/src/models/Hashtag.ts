@@ -13,6 +13,7 @@ export class MiHashtag {
 	public id: string;
 
 	@Index({ unique: true })
+	@Index('IDX_HASHTAG_NAME_PATTERN', { synchronize: false }) // 前方一致検索用 (varchar_pattern_ops)
 	@Column('varchar', {
 		length: 128,
 	})
