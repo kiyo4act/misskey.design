@@ -107,6 +107,7 @@ WORKDIR /misskey
 COPY --chown=misskey:misskey --from=bun-builder /misskey/package.json /misskey/healthcheck.sh ./
 COPY --chown=misskey:misskey --from=bun-builder /misskey/built ./built
 COPY --chown=misskey:misskey --from=bun-builder /misskey/packages/backend/assets ./packages/backend/assets
+COPY --chown=misskey:misskey --from=bun-builder /misskey/packages/backend/src/server/assets ./packages/backend/src/server/assets
 COPY --chown=misskey:misskey --from=bun-builder /misskey/packages/frontend/assets ./packages/frontend/assets
 COPY --chown=misskey:misskey --from=bun-builder /out ./
 COPY --chown=misskey:misskey --from=bun-builder /misskey/packages/backend/built/misskey ./packages/backend/built/misskey
