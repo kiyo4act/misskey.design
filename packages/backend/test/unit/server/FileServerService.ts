@@ -91,8 +91,6 @@ describe('FileServerService', () => {
 	let remoteTextUrl: string;
 	let remoteFlatPngUrl: string;
 	const storedPaths: string[] = [];
-	let createdFallbackAssets = false;
-	let fallbackAssetsDir = '';
 
 	function writeInternalFile(key: string, data: Buffer = dummyBuffer) {
 		const dest = internalStorageService.resolvePath(key);
@@ -214,13 +212,6 @@ describe('FileServerService', () => {
 		remoteSvgUrl = remoteServerInfo.svgUrl;
 		remoteTextUrl = remoteServerInfo.textUrl;
 		remoteFlatPngUrl = remoteServerInfo.flatPngUrl;
-
-		fallbackAssetsDir = path.resolve('src/server/file/assets');
-		if (!fs.existsSync(fallbackAssetsDir)) {
-			fs.mkdirSync(fallbackAssetsDir, { recursive: true });
-			fs.copyFileSync(dummyPath, path.join(fallbackAssetsDir, 'dummy.png'));
-			createdFallbackAssets = true;
-		}
 	});
 
 	afterEach(async () => {
@@ -240,9 +231,6 @@ describe('FileServerService', () => {
 		await externalFastify.close();
 		await remoteServer.close();
 		await db.destroy();
-		if (createdFallbackAssets) {
-			fs.rmSync(fallbackAssetsDir, { recursive: true, force: true });
-		}
 	});
 
 	describe('GET /files/app-default.jpg', () => {
@@ -316,6 +304,7 @@ describe('FileServerService', () => {
 
 			expect(res.statusCode).toBe(404);
 			expect(res.headers['cache-control']).toBe('public, max-age=0');
+			expect(res.rawPayload).toStrictEqual(dummyBuffer);
 		});
 
 		test('GET /files/:key 画像配信ヘッダを検証する', async () => {
@@ -678,6 +667,23 @@ describe('FileServerService', () => {
 
 			expect(res.statusCode).toBe(404);
 			expect(res.headers['cache-control']).toBe('max-age=300');
+		});
+
+		test.each([
+			['存在しない', () => new URL('/not-found.png', remotePngUrl).href],
+			['接続できない', () => 'http://127.0.0.1:1/dummy.png'],
+		])('GET /proxy/:url* %s画像でも fallback 指定時はダミー画像を返す', async (_, getUrl) => {
+			const res = await fastify.inject({
+				method: 'GET',
+				url: `/proxy/image.webp?url=${encodeURIComponent(getUrl())}&emoji=1&fallback=1`,
+				headers: {
+					'user-agent': 'Mozilla/5.0',
+				},
+			});
+
+			expect(res.statusCode).toBe(200);
+			expect(res.headers['content-type']).toBe('image/png');
+			expect(res.rawPayload).toStrictEqual(dummyBuffer);
 		});
 
 		test('GET /proxy/:url* 非画像は 403 を返す', async () => {
