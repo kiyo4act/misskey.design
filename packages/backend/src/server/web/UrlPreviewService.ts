@@ -17,6 +17,7 @@ import { UtilityService } from '@/core/UtilityService.js';
 import { bindThis } from '@/decorators.js';
 import { ApiError } from '@/server/api/error.js';
 import { MiMeta } from '@/models/Meta.js';
+import { fetchXfolioSummary, isXfolioBotCheckPage } from './xfolio-preview.js';
 import type { FastifyRequest, FastifyReply } from 'fastify';
 
 @Injectable()
@@ -39,6 +40,10 @@ export class UrlPreviewService implements OnApplicationShutdown {
 		this.logger = this.loggerService.getLogger('url-preview');
 		this.summaryCache = new MemoryKVCache<SummalyResult>(1000 * 60 * 60, 100); // 1h, 100件
 		this.summalyDefaultUserAgent = `SummalyBot/${_SUMMALY_VERSION_} (${this.config.url}; +https://github.com/misskey-dev/summaly/blob/master/README.md)`;
+	}
+
+	private get userAgent(): string {
+		return this.meta.urlPreviewUserAgent ?? this.summalyDefaultUserAgent;
 	}
 
 	@bindThis
@@ -85,7 +90,7 @@ export class UrlPreviewService implements OnApplicationShutdown {
 
 		try {
 			const fetcher = async () => {
-				const result = await (
+				let result = await (
 					this.meta.urlPreviewSummaryProxyUrl
 					? this.fetchSummaryFromProxy(url, lang)
 					: this.fetchSummary(url, lang)
@@ -97,6 +102,10 @@ export class UrlPreviewService implements OnApplicationShutdown {
 
 				if (result.player.url && !result.player.url.startsWith('http://') && !result.player.url.startsWith('https://')) {
 					return undefined;
+				}
+
+				if (isXfolioBotCheckPage(result)) {
+					result = await fetchXfolioSummary(result, this.httpRequestService, this.userAgent);
 				}
 
 				return result;
@@ -147,7 +156,7 @@ export class UrlPreviewService implements OnApplicationShutdown {
 				http: this.httpRequestService.httpAgent,
 				https: this.httpRequestService.httpsAgent,
 			},
-			userAgent: this.meta.urlPreviewUserAgent ?? this.summalyDefaultUserAgent,
+			userAgent: this.userAgent,
 			operationTimeout: this.meta.urlPreviewTimeout,
 			contentLengthLimit: this.meta.urlPreviewMaximumContentLength,
 			contentLengthRequired: this.meta.urlPreviewRequireContentLength,
@@ -161,7 +170,7 @@ export class UrlPreviewService implements OnApplicationShutdown {
 			url: url,
 			lang: lang ?? 'ja-JP',
 			followRedirects: this.meta.urlPreviewAllowRedirect,
-			userAgent: this.meta.urlPreviewUserAgent ?? this.summalyDefaultUserAgent,
+			userAgent: this.userAgent,
 			operationTimeout: this.meta.urlPreviewTimeout,
 			contentLengthLimit: this.meta.urlPreviewMaximumContentLength,
 			contentLengthRequired: this.meta.urlPreviewRequireContentLength,
