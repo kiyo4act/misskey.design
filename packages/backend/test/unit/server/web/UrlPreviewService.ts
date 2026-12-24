@@ -5,6 +5,7 @@
 
 import type { SummalyResult } from '@misskey-dev/summaly';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { StatusError } from '@/misc/status-error.js';
 import { UrlPreviewService } from '@/server/web/UrlPreviewService.js';
 
 const { summaly } = vi.hoisted(() => ({ summaly: vi.fn() }));
@@ -135,15 +136,53 @@ describe('UrlPreviewService', () => {
 			expect(getHtml).not.toHaveBeenCalled();
 		});
 
+		describe('oEmbed に対応していないページ', () => {
+			const oEmbedUrl = (url: string) => `https://xfolio.jp/oembed?url=${encodeURIComponent(url)}&format=json`;
+			const portfolioUrl = 'https://xfolio.jp/portfolio/alice';
+			const notFound = new StatusError('404 Not Found', 404, 'Not Found');
+
+			test.each([
+				'https://xfolio.jp/portfolio/alice/shop',
+				'https://xfolio.jp/en/portfolio/alice/shop?page=1',
+				'https://xfolio.jp/portfolio/alice/series/1',
+			])('%s では作者のポートフォリオの情報を使う', async (url) => {
+				const portfolioEmbedUrl = 'https://xfolio.jp/embed/portfolio/alice';
+				getJson.mockImplementation(async (requested: string) => {
+					if (requested !== oEmbedUrl(portfolioUrl)) throw notFound;
+					return { ...oEmbed, title: 'アリスのポートフォリオ', html: oEmbed.html.replace(embedUrl, portfolioEmbedUrl) };
+				});
+				const { status, body } = await preview({ ...botCheckPage, url });
+
+				expect(status).toBe(200);
+				expect(body).toMatchObject({ title: 'アリスのポートフォリオ', description: 'アリス', player: { url: portfolioEmbedUrl }, sensitive: false, url });
+				expect(getHtml).toHaveBeenCalledExactlyOnceWith(portfolioEmbedUrl, undefined, expect.anything());
+			});
+
+			test.each([
+				['https://xfolio.jp/portfolio/alice/shop', 2],
+				['https://xfolio.jp/portfolio/alice', 1],
+				['https://xfolio.jp/portfolio/alice/', 2],
+			])('%s でポートフォリオの情報も取得できなければ、サイト名だけを表示する', async (url, requests) => {
+				getJson.mockRejectedValue(notFound);
+				const { status, body } = await preview({ ...botCheckPage, url });
+
+				expect(status).toBe(200);
+				expect(body).toMatchObject({ title: 'Xfolio', description: null, thumbnail: null, player: { url: null }, sitename: 'xfolio.jp', url });
+				expect(getJson).toHaveBeenCalledTimes(requests);
+				expect(getHtml).not.toHaveBeenCalled();
+			});
+		});
+
 		test.each([
-			['404 が返ってきた', () => getJson.mockRejectedValue(new Error('404 Not Found'))],
-			['内容が不正な', () => getJson.mockResolvedValue({ ...oEmbed, title: '' })],
-		])('oEmbed で%sときは確認画面の内容を表示せず失敗にする', async (_, setup) => {
+			['エラーが返ってきた', () => getJson.mockRejectedValue(new StatusError('503 Service Unavailable', 503, 'Service Unavailable'))],
+			['不正な内容が返ってきた', () => getJson.mockResolvedValue({ ...oEmbed, title: '' })],
+		])('oEmbed で%sときは失敗にする', async (_, setup) => {
 			setup();
 			const { status, body } = await preview(botCheckPage);
 
 			expect(status).toBe(422);
 			expect(body).toMatchObject({ error: { code: 'URL_PREVIEW_FAILED' } });
+			expect(getJson).toHaveBeenCalledTimes(1);
 		});
 
 		test('確認画面以外のページや別のサイトでは oEmbed に問い合わせない', async () => {

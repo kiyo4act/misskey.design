@@ -5,6 +5,7 @@
 
 import type { SummalyResult } from '@misskey-dev/summaly';
 import type { HttpRequestService } from '@/core/HttpRequestService.js';
+import { StatusError } from '@/misc/status-error.js';
 import { parseUntrustedHtml } from '@/misc/parse-untrusted-html.js';
 import { truncate } from '@/misc/truncate.js';
 import { query } from '@/misc/prelude/url.js';
@@ -12,8 +13,7 @@ import { query } from '@/misc/prelude/url.js';
 const XFOLIO_ORIGIN = 'https://xfolio.jp';
 
 type XfolioOEmbed = {
-	version?: unknown;
-	title?: unknown;
+	title: string;
 	author_name?: unknown;
 	thumbnail_url?: unknown;
 	html?: unknown;
@@ -33,7 +33,8 @@ export function isXfolioBotCheckPage(summary: SummalyResult): boolean {
 
 /**
  * Xfolio が外部サービス向けに公開している oEmbed から、確認画面の代わりに表示する情報を取得する。
- * oEmbed に対応していないページや、作者が埋め込みを許可していないページでは例外を投げる。
+ * ショップやシリーズなど oEmbed に対応していないページでは、作者のポートフォリオの情報を使う。
+ * それも取得できないとき (作者が埋め込みを許可していない場合など) は、Xfolio のページであることだけを示す。
  */
 export async function fetchXfolioSummary(
 	summary: SummalyResult,
@@ -43,10 +44,12 @@ export async function fetchXfolioSummary(
 	const headers = { 'User-Agent': userAgent };
 
 	// oEmbed は言語付きのパス (/en/portfolio/...) を受け付けない
-	const pageUrl = XFOLIO_ORIGIN + new URL(summary.url).pathname.replace(/^\/[a-z]{2}\//, '/');
-	const oEmbed = await httpRequestService.getJson<XfolioOEmbed | null>(`${XFOLIO_ORIGIN}/oembed?${query({ url: pageUrl, format: 'json' })}`, undefined, headers);
-	if (oEmbed?.version !== '1.0' || typeof oEmbed.title !== 'string' || oEmbed.title === '') {
-		throw new Error('Invalid oEmbed response from Xfolio');
+	const path = new URL(summary.url).pathname.replace(/^\/[a-z]{2}\//, '/');
+	const portfolioPath = path.split('/', 3).join('/');
+	const oEmbed = await fetchOEmbed(path, httpRequestService, headers)
+		?? (path !== portfolioPath ? await fetchOEmbed(portfolioPath, httpRequestService, headers) : null);
+	if (oEmbed == null) {
+		return { ...summary, title: 'Xfolio', thumbnail: null };
 	}
 
 	const embedUrl = getEmbedUrl(oEmbed.html);
@@ -67,6 +70,25 @@ export async function fetchXfolioSummary(
 		},
 		sensitive: embedUrl == null || await isAgeRestricted(embedUrl, httpRequestService, headers),
 	};
+}
+
+/** oEmbed が用意されていないページでは null を返す */
+async function fetchOEmbed(
+	path: string,
+	httpRequestService: Pick<HttpRequestService, 'getJson'>,
+	headers: Record<string, string>,
+): Promise<XfolioOEmbed | null> {
+	const url = `${XFOLIO_ORIGIN}/oembed?${query({ url: XFOLIO_ORIGIN + path, format: 'json' })}`;
+	try {
+		const oEmbed = await httpRequestService.getJson<XfolioOEmbed & { version?: unknown } | null>(url, undefined, headers);
+		if (oEmbed?.version !== '1.0' || typeof oEmbed.title !== 'string' || oEmbed.title === '') {
+			throw new Error('Invalid oEmbed response from Xfolio');
+		}
+		return oEmbed;
+	} catch (err) {
+		if (err instanceof StatusError && err.statusCode === 404) return null;
+		throw err;
+	}
 }
 
 function getEmbedUrl(html: unknown): string | null {
