@@ -30,6 +30,10 @@
         {
           "name": "MISSKEY_MIGRATION_CREATE_INDEX_CONCURRENTLY",
           "value": "1"
+        },
+        {
+          "name": "MISSKEY_REMOTE_FILES_URL",
+          "value": "https://d3ua2gy0ssghod.cloudfront.net"
         }
       ],
       "secrets": [
