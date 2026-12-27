@@ -225,3 +225,64 @@ describe('DriveFileEntityService', () => {
 		});
 	});
 });
+
+describe('DriveFileEntityService (CDN)', () => {
+	const key = 'webpublic-7a5b9c5e-0000-4000-8000-000000000000';
+	const local = `https://misskey.test/files/${key}`;
+	const cdn = `https://cdn.test/files/${key}`;
+
+	const createService = (remoteFilesUrl: string | null) => new DriveFileEntityService(
+		{
+			url: 'https://misskey.test',
+			mediaProxy: 'https://misskey.test/proxy',
+			externalMediaProxyEnabled: false,
+			remoteFilesUrl,
+		} as any,
+		{ proxyRemoteFiles: true } as any,
+		{} as any,
+		{} as any,
+		{} as any,
+		{} as any,
+		{ getExternalVideoThumbnailUrl: () => null } as any,
+		{ parse: () => ({ date: new Date(0) }) } as any,
+	);
+
+	const createLink = (override: Record<string, unknown> = {}) => ({
+		id: 'file',
+		type: 'audio/mpeg',
+		properties: {},
+		userId: null,
+		userHost: 'remote.test',
+		isLink: true,
+		uri: 'https://remote.test/a.mp3',
+		url: 'https://remote.test/a.mp3',
+		webpublicUrl: null,
+		thumbnailUrl: null,
+		webpublicAccessKey: key,
+		...override,
+	}) as any;
+
+	test('中継しているリモートファイルは CDN の URL を返す', async () => {
+		const service = createService('https://cdn.test');
+		expect((await service.pack(createLink())).url).toBe(cdn);
+		expect((await service.packMany([createLink()]))[0].url).toBe(cdn);
+	});
+
+	test('未設定なら自サーバーの URL を返す', async () => {
+		expect((await createService(null).pack(createLink())).url).toBe(local);
+	});
+
+	test('DB への保存や連合に使う URL は変えない', () => {
+		const service = createService('https://cdn.test');
+		expect(service.getPublicUrl(createLink())).toBe(local);
+		expect(service.getPublicUrl(createLink(), 'avatar')).toBe('https://misskey.test/proxy/avatar.webp?url=https%3A%2F%2Fremote.test%2Fa.mp3&avatar=1');
+	});
+
+	test('自サーバーに保存しているファイルは変えない', async () => {
+		const service = createService('https://cdn.test');
+		const internal = createLink({ isLink: false, uri: null, userHost: null, url: local });
+		expect((await service.pack(internal)).url).toBe(local);
+		const objectStorage = createLink({ isLink: false, uri: null, userHost: null, url: 'https://storage.test/a.mp3' });
+		expect((await service.pack(objectStorage)).url).toBe('https://storage.test/a.mp3');
+	});
+});

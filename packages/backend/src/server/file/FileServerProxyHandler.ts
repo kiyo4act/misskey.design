@@ -260,8 +260,14 @@ export class FileServerProxyHandler {
 	}
 
 	private async getStreamAndTypeFromUrl(url: string): Promise<ProxySource> {
-		if (url.startsWith(`${this.config.url}/files/`)) {
-			const key = url.replace(`${this.config.url}/files/`, '').split('/').shift();
+		// CDN の URL も中身は自サーバーのファイルなので、取りに行かずに直接解決する
+		const localPrefix = [this.config.url, this.config.remoteFilesUrl]
+			.filter(origin => origin != null)
+			.map(origin => `${origin}/files/`)
+			.find(prefix => url.startsWith(prefix));
+
+		if (localPrefix != null) {
+			const key = url.slice(localPrefix.length).split('/').shift();
 			if (!key) throw new StatusError('Invalid File Key', 400, 'Invalid File Key');
 
 			return await this.fileResolver.resolveFileByAccessKey(key);

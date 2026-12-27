@@ -809,5 +809,34 @@ describe('FileServerService', () => {
 			expect(res.headers['cache-control']).toBe('max-age=31536000, immutable');
 			expect(res.headers['content-disposition'] ?? '').toContain('dummy.png');
 		});
+
+		test('GET /proxy/:url* CDN の URL は取りに行かずに自サーバーのファイルとして解決する', async () => {
+			const accessKey = randomString();
+			writeInternalFile(accessKey);
+			await insertDriveFile({
+				accessKey,
+				storedInternal: true,
+				isLink: false,
+			});
+
+			const downloadSpy = vi.spyOn(FileServerFileResolver.prototype, 'downloadAndDetectTypeFromUrl');
+			config.remoteFilesUrl = 'https://cdn.test';
+			try {
+				const res = await fastify.inject({
+					method: 'GET',
+					url: `/proxy/any?url=${encodeURIComponent(`https://cdn.test/files/${accessKey}`)}&origin=1`,
+					headers: {
+						'user-agent': 'Mozilla/5.0',
+					},
+				});
+
+				expect(res.statusCode).toBe(200);
+				expect(res.headers['content-disposition'] ?? '').toContain('dummy.png');
+				expect(downloadSpy).not.toHaveBeenCalled();
+			} finally {
+				config.remoteFilesUrl = null;
+				downloadSpy.mockRestore();
+			}
+		});
 	});
 });
