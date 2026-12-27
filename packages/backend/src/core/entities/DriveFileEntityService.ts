@@ -137,6 +137,22 @@ export class DriveFileEntityService {
 		return url;
 	}
 
+	/**
+	 * クライアントに返す URL。中継しているリモートファイルは、CDN が設定されていればそちらに向ける。
+	 * getPublicUrl の結果は DB への保存や連合にも使われ、CDN をやめたときに直せなくなるため、そちらは変えない。
+	 */
+	@bindThis
+	private getClientUrl(file: MiDriveFile): string {
+		const url = this.getPublicUrl(file);
+		const localPrefix = `${this.config.url}/files/`;
+
+		if (this.config.remoteFilesUrl != null && file.isLink && url.startsWith(localPrefix)) {
+			return `${this.config.remoteFilesUrl}/files/${url.slice(localPrefix.length)}`;
+		}
+
+		return url;
+	}
+
 	@bindThis
 	public async calcDriveUsageOf(user: MiUser['id'] | { id: MiUser['id'] }): Promise<number> {
 		const id = typeof user === 'object' ? user.id : user;
@@ -209,7 +225,7 @@ export class DriveFileEntityService {
 			isSensitive: file.isSensitive,
 			blurhash: file.blurhash,
 			properties: opts.self ? file.properties : this.getPublicProperties(file),
-			url: opts.self ? file.url : this.getPublicUrl(file),
+			url: opts.self ? file.url : this.getClientUrl(file),
 			thumbnailUrl: this.getThumbnailUrl(file),
 			comment: file.comment,
 			folderId: file.folderId,
@@ -248,7 +264,7 @@ export class DriveFileEntityService {
 			isSensitive: file.isSensitive,
 			blurhash: file.blurhash,
 			properties: opts.self ? file.properties : this.getPublicProperties(file),
-			url: opts.self ? file.url : this.getPublicUrl(file),
+			url: opts.self ? file.url : this.getClientUrl(file),
 			thumbnailUrl: this.getThumbnailUrl(file),
 			comment: file.comment,
 			folderId: file.folderId,

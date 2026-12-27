@@ -113,6 +113,7 @@ type Source = {
 	inboxJobMaxAttempts?: number;
 
 	mediaProxy?: string;
+	remoteFilesUrl?: string;
 	videoThumbnailGenerator?: string;
 
 	perChannelMaxNoteCacheCount?: number;
@@ -214,6 +215,8 @@ export type Config = {
 	rootDir: string;
 	mediaProxy: string;
 	externalMediaProxyEnabled: boolean;
+	/** 中継しているリモートファイル (/files/) を配る CDN のオリジン。null なら自サーバーから配る */
+	remoteFilesUrl: string | null;
 	videoThumbnailGenerator: string | null;
 	redis: RedisOptionsResolved;
 	redisForPubsub: RedisOptionsResolved;
@@ -346,6 +349,7 @@ export function loadConfig(): Config {
 		inboxJobMaxAttempts: config.inboxJobMaxAttempts,
 		mediaProxy: externalMediaProxy ?? internalMediaProxy,
 		externalMediaProxyEnabled: externalMediaProxy !== null && externalMediaProxy !== internalMediaProxy,
+		remoteFilesUrl: (config.remoteFilesUrl ?? process.env.MISSKEY_REMOTE_FILES_URL)?.replace(/\/+$/, '') || null,
 		videoThumbnailGenerator: config.videoThumbnailGenerator ?
 			config.videoThumbnailGenerator.endsWith('/') ? config.videoThumbnailGenerator.substring(0, config.videoThumbnailGenerator.length - 1) : config.videoThumbnailGenerator
 			: null,

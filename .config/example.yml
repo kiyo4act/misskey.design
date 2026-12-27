@@ -422,6 +422,11 @@ proxyBypassHosts:
 # * Perform image compression (on a different server resource than the main process)
 #mediaProxy: https://example.com/proxy
 
+# CDN origin for relayed remote files (/files/)
+# The CDN must forward /files/* to this server and send "Access-Control-Allow-Origin: *".
+# Can also be set with the MISSKEY_REMOTE_FILES_URL environment variable.
+#remoteFilesUrl: https://cdn.example.com
+
 # Movie Thumbnail Generation URL
 # There is no reference implementation.
 # For example, Misskey will point to the following URL:
