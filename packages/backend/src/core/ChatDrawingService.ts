@@ -1102,11 +1102,10 @@ export class ChatDrawingService {
 			await this.s3Service.upload(this.meta, {
 				Bucket: this.meta.objectStorageBucket,
 				Key: this.objectStorageKey(accessKey),
-				Body: png,
 				ContentType: 'image/png',
 				CacheControl: 'max-age=31536000, immutable',
 				...(this.meta.objectStorageSetPublicRead ? { ACL: 'public-read' as const } : {}),
-			});
+			}, png);
 		} else {
 			this.internalStorageService.saveFromBuffer(drawingStorageKey(accessKey), png);
 		}
@@ -1117,10 +1116,7 @@ export class ChatDrawingService {
 		if (this.meta.useObjectStorage && this.meta.objectStorageBucket) {
 			// Idempotent; swallow failures so a missing old object doesn't break the save path.
 			try {
-				await this.s3Service.delete(this.meta, {
-					Bucket: this.meta.objectStorageBucket,
-					Key: this.objectStorageKey(accessKey),
-				});
+				await this.s3Service.delete(this.meta, this.objectStorageKey(accessKey));
 			} catch { /* noop */ }
 		} else {
 			this.internalStorageService.del(drawingStorageKey(accessKey));

@@ -279,6 +279,7 @@ const NOT_FIRED_TIMEOUT = 500;
  *
  * 購読の完了を待たずに投稿や削除をすると、連合の方が早く終わった場合にイベントを取り逃す。
  * サーバーは受け取ったメッセージを順番に処理するので、最後に送った接続要求の応答が返れば、それ以前の購読も済んでいる。
+ * 確認に使うチャンネルは、モデレーターでなくても接続できて、同じ接続で何度でも開けるものにする。
  */
 async function waitForSubscription(stream: Misskey.Stream): Promise<void> {
 	const id = 'wait-for-subscription';
@@ -286,7 +287,7 @@ async function waitForSubscription(stream: Misskey.Stream): Promise<void> {
 		stream.on('connected' as never, ((body: { id: string }) => {
 			if (body.id === id) resolve();
 		}) as never);
-		stream.send('connect', { channel: 'serverStats', id, pong: true });
+		stream.send('connect', { channel: 'homeTimeline', id, pong: true });
 	});
 }
 

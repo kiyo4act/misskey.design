@@ -1,6 +1,6 @@
 # syntax = docker/dockerfile:1.27
 
-ARG NODE_VERSION=26.13.1-trixie
+ARG NODE_VERSION=26.15.1-trixie
 
 # build assets & compile TypeScript
 
@@ -111,6 +111,8 @@ COPY --chown=misskey:misskey --from=bun-builder /misskey/packages/backend/src/se
 COPY --chown=misskey:misskey --from=bun-builder /misskey/packages/frontend/assets ./packages/frontend/assets
 COPY --chown=misskey:misskey --from=bun-builder /out ./
 COPY --chown=misskey:misskey --from=bun-builder /misskey/packages/backend/built/misskey ./packages/backend/built/misskey
+# ビルド時に生成され、実行ファイルに含まれないもの (/api.json の内容と、取り込んだパッケージのライセンス表記)
+COPY --chown=misskey:misskey --from=bun-builder /misskey/packages/backend/built/openapi-definitions.json /misskey/packages/backend/built/THIRD-PARTY-NOTICES.txt ./packages/backend/built/
 
 # sharp などのネイティブモジュールが使う malloc を置き換えて、メモリの断片化を抑える (Bun 自体は独自のアロケーターを使う)
 ENV LD_PRELOAD=/usr/local/lib/libjemalloc.so

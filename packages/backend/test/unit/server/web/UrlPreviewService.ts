@@ -9,14 +9,14 @@ import { StatusError } from '@/misc/status-error.js';
 import { UrlPreviewService } from '@/server/web/UrlPreviewService.js';
 
 const { summaly } = vi.hoisted(() => ({ summaly: vi.fn() }));
-vi.mock('@misskey-dev/summaly', () => ({ summaly }));
+vi.mock('@misskey-dev/summaly', () => ({ createSummaly: () => summaly }));
 
 const workUrl = 'https://xfolio.jp/portfolio/alice/works/1';
 const embedUrl = 'https://xfolio.jp/embed/works/alice/1';
 
 /** Bot判定の確認画面を summaly が解析した結果 */
 const botCheckPage: SummalyResult = {
-	title: 'XfolioXfolio',
+	title: 'xfolio.jp',
 	icon: 'https://xfolio.jp/assets/images/common/favicon.ico',
 	description: null,
 	thumbnail: 'https://xfolio.jp/assets/images/common/web_clip_icon.png',
@@ -192,8 +192,8 @@ describe('UrlPreviewService', () => {
 				thumbnail: 'https://xfolio.jp/ogp_asset.php?id=abc%3D%3D&ogp=yes',
 			};
 			expect((await preview(normalPage)).body).toMatchObject({ title: 'Xfolio の使い方', sitename: 'xfolio.jp', sensitive: false });
-			expect((await preview({ ...botCheckPage, url: 'https://xfolio.jp/' })).body).toMatchObject({ title: 'XfolioXfolio' });
-			expect((await preview({ ...botCheckPage, url: 'https://example.com/portfolio/alice/works/1' })).body).toMatchObject({ title: 'XfolioXfolio' });
+			expect((await preview({ ...botCheckPage, url: 'https://xfolio.jp/' })).body).toMatchObject({ title: 'xfolio.jp' });
+			expect((await preview({ ...botCheckPage, url: 'https://example.com/portfolio/alice/works/1' })).body).toMatchObject({ title: 'xfolio.jp' });
 			expect(getJson).not.toHaveBeenCalled();
 			expect(getHtml).not.toHaveBeenCalled();
 		});

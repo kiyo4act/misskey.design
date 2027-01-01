@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { getElementsByTagName } from 'domutils';
 import type { SummalyResult } from '@misskey-dev/summaly';
 import type { HttpRequestService } from '@/core/HttpRequestService.js';
 import { StatusError } from '@/misc/status-error.js';
-import { parseUntrustedHtml } from '@/misc/parse-untrusted-html.js';
+import { hasClass, parseUntrustedHtml } from '@/misc/parse-untrusted-html.js';
 import { truncate } from '@/misc/truncate.js';
 import { query } from '@/misc/prelude/url.js';
 
@@ -21,14 +22,14 @@ type XfolioOEmbed = {
 
 /**
  * 作者が「Bot対策機能」を有効にしている Xfolio のページでは、作品の代わりにBot判定の確認画面が返ってくる。
- * 確認画面には og:title が無く、ロゴの SVG に含まれる <title>Xfolio</title> だけがタイトルとして取れる。
+ * 確認画面にはページのタイトルが無いため、summaly は代わりにホスト名をタイトルとして返す。
  */
 export function isXfolioBotCheckPage(summary: SummalyResult): boolean {
 	const url = new URL(summary.url);
 	return url.hostname === 'xfolio.jp'
 		&& /^\/(?:[a-z]{2}\/)?portfolio\/./.test(url.pathname)
 		&& summary.player.url == null
-		&& /^(?:Xfolio\s*)*$/.test(summary.title ?? '');
+		&& summary.title === url.hostname;
 }
 
 /**
@@ -107,8 +108,8 @@ async function isAgeRestricted(
 ): Promise<boolean> {
 	try {
 		const html = await httpRequestService.getHtml(embedUrl, undefined, headers);
-		const images = parseUntrustedHtml(html).querySelectorAll('img.embed__image');
-		return images.length === 0 || images.some(image => image.classNames.includes('r18'));
+		const images = getElementsByTagName('img', parseUntrustedHtml(html)).filter(image => hasClass(image, 'embed__image'));
+		return images.length === 0 || images.some(image => image.attribs.class.includes('r18'));
 	} catch {
 		return true;
 	}
